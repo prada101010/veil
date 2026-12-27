@@ -72,7 +72,7 @@ private:
 
 void test_emulator() {
     FakeMem mem;
-    const std::vector<std::pair<uint64_t, uint64_t>> exec = {{0x1000, 0x1100}};
+    const std::vector<std::pair<uint64_t, uint64_t>> exec = {{0x1000, 0x1300}};
 
     // ldr x0, [x0, #0x510]; ret
     mem.put_u64(0x2510, 0x1122334455667788ULL);
@@ -93,11 +93,23 @@ void test_emulator() {
     CHECK(result.ok);
     CHECK(result.out.x0 == 0x56781234ULL);
 
-    // str x0, [x1] must fail instead of pretending to be a load.
-    mem.put_insn(0x1020, 0xF9000020u);
-    result = emulate(mem, 0x1020, {0x1111, 0x2222}, exec, 64);
+    // str x0, [x1] is shadowed inside the emulator and never mutates process memory.
+    mem.put_u64(0x5000, 0xDEADBEEFCAFEBABEULL);
+    mem.put_insn(0x1020, 0xF9000020u); // str x0, [x1]
+    mem.put_insn(0x1024, 0xF9400020u); // ldr x0, [x1]
+    mem.put_insn(0x1028, 0xD65F03C0u); // ret
+    result = emulate(mem, 0x1020, {0x1111222233334444ULL, 0x5000}, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x1111222233334444ULL);
+    uint64_t original = 0;
+    CHECK(mem.read(0x5000, &original, sizeof(original)));
+    CHECK(original == 0xDEADBEEFCAFEBABEULL);
+
+    // A store to a low invalid address still faults.
+    mem.put_insn(0x102C, 0xF9000020u); // str x0, [x1]
+    result = emulate(mem, 0x102C, {0x1111, 0x0}, exec, 64);
     CHECK(!result.ok);
-    CHECK(result.error.kind == EmuErrorKind::Unsupported);
+    CHECK(result.error.kind == EmuErrorKind::MemFault);
 
     // Standard function prologue/epilogue must use the emulator's private stack.
     mem.put_insn(0x1040, 0xA9BF7BFDu); // stp x29, x30, [sp, #-16]!
@@ -188,6 +200,157 @@ void test_emulator() {
     CHECK(result.ok);
     CHECK(result.out.x0 == 0x88776655ULL);
     CHECK(result.out.reads[0].addr == 0x3044);
+
+    // The helper fault instruction: LDR X20, [X21, W0, SXTW #3].
+    mem.put_u64(0x6000 + 0x8bc3ULL * 8, 0x123456789ABCDEF0ULL);
+    mem.put_insn(0x10D0, 0xF860DAB4u); // ldr x20, [x21, w0, sxtw #3]
+    mem.put_insn(0x10D4, 0xAA1403E0u); // mov x0, x20
+    mem.put_insn(0x10D8, 0xD65F03C0u); // ret
+    regs.assign(31, 0);
+    regs[21] = 0x6000;
+    regs[0] = 0x8bc3;
+    result = emulate(mem, 0x10D0, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x123456789ABCDEF0ULL);
+    CHECK(result.out.reads.size() == 1);
+    CHECK(result.out.reads[0].addr == 0x6000 + 0x8bc3ULL * 8);
+
+    // Post-index load updates its base register.
+    mem.put_u64(0x3100, 0xAAAAAAAABBBBBBBBULL);
+    mem.put_u64(0x3110, 0xCCCCCCCCDDDDDDDDULL);
+    mem.put_insn(0x10E0, 0xF8410420u); // ldr x0, [x1], #16
+    mem.put_insn(0x10E4, 0xF9400020u); // ldr x0, [x1]
+    mem.put_insn(0x10E8, 0xD65F03C0u); // ret
+    regs.assign(31, 0);
+    regs[1] = 0x3100;
+    result = emulate(mem, 0x10E0, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0xCCCCCCCCDDDDDDDDULL);
+    CHECK(result.out.reads.size() == 2);
+    CHECK(result.out.reads[0].addr == 0x3100);
+    CHECK(result.out.reads[1].addr == 0x3110);
+
+    // Pre-index store updates its base and shadows the stored value.
+    mem.put_insn(0x10F0, 0xF8010C20u); // str x0, [x1, #16]!
+    mem.put_insn(0x10F4, 0xF9400020u); // ldr x0, [x1]
+    mem.put_insn(0x10F8, 0xD65F03C0u); // ret
+    regs.assign(31, 0);
+    regs[0] = 0x0102030405060708ULL;
+    regs[1] = 0x4FF0;
+    result = emulate(mem, 0x10F0, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x0102030405060708ULL);
+
+    // Post-index store updates its base and shadows the stored value.
+    mem.put_insn(0x1100, 0xF8010420u); // str x0, [x1], #16
+    mem.put_insn(0x1104, 0xF85F0020u); // ldur x0, [x1, #-16]
+    mem.put_insn(0x1108, 0xD65F03C0u); // ret
+    regs.assign(31, 0);
+    regs[0] = 0x0A0B0C0D0E0F1011ULL;
+    regs[1] = 0x4FE0;
+    result = emulate(mem, 0x1100, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x0A0B0C0D0E0F1011ULL);
+
+    // No-allocate pair store uses its signed offset too.
+    mem.put_insn(0x1110, 0xA8010440u); // stnp x0, x1, [x2, #16]
+    mem.put_insn(0x1114, 0xF9400840u); // ldr x0, [x2, #16]
+    mem.put_insn(0x1118, 0xD65F03C0u); // ret
+    regs.assign(31, 0);
+    regs[0] = 0x5555666677778888ULL;
+    regs[1] = 0x9999AAAABBBBCCCCULL;
+    regs[2] = 0x4F00;
+    result = emulate(mem, 0x1110, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x5555666677778888ULL);
+
+    // Release store and acquire load are shadowed reads/writes.
+    mem.put_insn(0x1120, 0xC89FFC20u); // stlr x0, [x1]
+    mem.put_insn(0x1124, 0xC8DFFC20u); // ldar x0, [x1]
+    mem.put_insn(0x1128, 0xD65F03C0u); // ret
+    regs.assign(31, 0);
+    regs[0] = 0x13579BDF2468ACE0ULL;
+    regs[1] = 0x4F10;
+    result = emulate(mem, 0x1120, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x13579BDF2468ACE0ULL);
+
+    // Byte exclusive load supports sub-word sizes.
+    mem.put_u64(0x3120, 0x1122334455667788ULL);
+    mem.put_insn(0x1130, 0x085F7C20u); // ldxrb w0, [x1]
+    mem.put_insn(0x1134, 0xD65F03C0u); // ret
+    regs.assign(31, 0);
+    regs[1] = 0x3120;
+    result = emulate(mem, 0x1130, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x88);
+
+    // Extended register add, multiply-add, divide, BIC, variable shift, CLZ and REV.
+    mem.put_insn(0x1140, 0x8B22CC20u); // add x0, x1, w2, sxtw #3
+    mem.put_insn(0x1144, 0xD65F03C0u);
+    regs.assign(31, 0);
+    regs[1] = 0x100;
+    regs[2] = 3;
+    result = emulate(mem, 0x1140, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x118);
+    regs[2] = 0xFFFFFFFFu;
+    result = emulate(mem, 0x1140, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x100 - 8);
+
+    mem.put_insn(0x1150, 0x9B020C20u); // madd x0, x1, x2, x3
+    mem.put_insn(0x1154, 0xD65F03C0u);
+    regs.assign(31, 0);
+    regs[1] = 5;
+    regs[2] = 7;
+    regs[3] = 11;
+    result = emulate(mem, 0x1150, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 46);
+
+    mem.put_insn(0x1160, 0x9AC20820u); // udiv x0, x1, x2
+    mem.put_insn(0x1164, 0xD65F03C0u);
+    regs.assign(31, 0);
+    regs[1] = 100;
+    regs[2] = 7;
+    result = emulate(mem, 0x1160, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 14);
+
+    mem.put_insn(0x1170, 0x8A220020u); // bic x0, x1, x2
+    mem.put_insn(0x1174, 0xD65F03C0u);
+    regs.assign(31, 0);
+    regs[1] = 0xF0F0;
+    regs[2] = 0x0FF0;
+    result = emulate(mem, 0x1170, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0xF000);
+
+    mem.put_insn(0x1180, 0x9AC22020u); // lsl x0, x1, x2
+    mem.put_insn(0x1184, 0xD65F03C0u);
+    regs.assign(31, 0);
+    regs[1] = 1;
+    regs[2] = 5;
+    result = emulate(mem, 0x1180, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 32);
+
+    mem.put_insn(0x1190, 0xDAC01020u); // clz x0, x1
+    mem.put_insn(0x1194, 0xD65F03C0u);
+    regs.assign(31, 0);
+    regs[1] = 0x0001000000000000ULL;
+    result = emulate(mem, 0x1190, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 15);
+
+    mem.put_insn(0x11A0, 0xDAC00C20u); // rev x0, x1
+    mem.put_insn(0x11A4, 0xD65F03C0u);
+    regs.assign(31, 0);
+    regs[1] = 0x0102030405060708ULL;
+    result = emulate(mem, 0x11A0, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x0807060504030201ULL);
 
     // Step limit.
     mem.put_insn(0x1030, 0x14000000u); // b 0x1030

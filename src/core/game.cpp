@@ -450,6 +450,7 @@ bool resolve_static_fields(const ProcessMem &mem, StaticInfo &out, std::string &
 
     std::map<uint64_t, std::set<std::string>> votes;
     std::vector<std::string> notes;
+    bool dumped_error = false;
     for (const auto &getter : getters) {
         uint64_t addr = 0;
         const char *mode = nullptr;
@@ -467,9 +468,27 @@ bool resolve_static_fields(const ProcessMem &mem, StaticInfo &out, std::string &
                 if (!code.empty()) code += " ";
                 code += fmt("%08X", instruction);
             }
+            std::string diag;
+            if (!dumped_error) {
+                dumped_error = true;
+                diag = " " + result.error.context();
+                if (result.error.pc >= 32) {
+                    diag += " faultcode=[";
+                    bool first = true;
+                    for (uint64_t offset = 0; offset < 48; offset += 4) {
+                        uint32_t instruction = 0;
+                        if (!mem.read_u32(result.error.pc - 32 + offset, instruction)) break;
+                        if (!first) diag += " ";
+                        first = false;
+                        diag += fmt("%08X", instruction);
+                    }
+                    diag += "]";
+                }
+            }
             notes.push_back(fmt("%s@0x%llX(%s) emu gagal: %s", getter.label,
                                 static_cast<unsigned long long>(addr), mode ? mode : "?",
-                                result.error.str().c_str()) + " code=[" + code + "]");
+                                result.error.str().c_str()) +
+                            " code=[" + code + "]" + diag);
             continue;
         }
         const auto &emu = result.out;

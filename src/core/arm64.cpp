@@ -108,6 +108,11 @@ public:
                 return false;
             }
             ++steps;
+            trace_buf[trace_pos] = {pc, insn};
+            trace_pos = (trace_pos + 1) % EmuError::kTraceLen;
+            if (trace_len < EmuError::kTraceLen) {
+                ++trace_len;
+            }
             if (!step(pc, insn)) {
                 return false;
             }
@@ -137,6 +142,9 @@ private:
     std::vector<std::pair<uint64_t, uint64_t>> call_stack;
     std::map<uint64_t, uint8_t> stack_bytes;
     std::map<uint64_t, uint8_t> shadow_bytes;
+    EmuTraceEntry trace_buf[EmuError::kTraceLen]{};
+    uint8_t trace_len = 0;
+    uint8_t trace_pos = 0;
 
     bool in_exec(uint64_t addr) const {
         for (const auto &r : exec) {
@@ -152,6 +160,14 @@ private:
         error.pc = at_pc;
         error.insn = insn;
         error.target = target;
+        std::memcpy(error.regs, x, sizeof(error.regs));
+        error.sp = sp;
+        error.trace_count = trace_len;
+        const uint8_t start = static_cast<uint8_t>((trace_pos + EmuError::kTraceLen - trace_len) %
+                                                   EmuError::kTraceLen);
+        for (uint8_t i = 0; i < trace_len; ++i) {
+            error.trace[i] = trace_buf[(start + i) % EmuError::kTraceLen];
+        }
     }
 
     bool read_bytes(uint64_t addr, void *buf, size_t len) {
@@ -165,49 +181,100 @@ private:
         return addr >= kStackBottom && addr <= kStackTop && len <= kStackTop - addr;
     }
 
-    bool read_data(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size,
-                   uint64_t &out) {
+    bool read_mem(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size, uint8_t *out) {
+        if (addr < 0x1000 || addr > UINT64_MAX - size || size == 0 || size > 16) {
+            fail(EmuErrorKind::MemFault, at_pc, insn, addr);
+            return false;
+        }
         if (is_stack(addr, size)) {
-            out = 0;
             for (uint8_t i = 0; i < size; ++i) {
                 auto it = stack_bytes.find(addr + i);
-                if (it != stack_bytes.end()) out |= uint64_t(it->second) << (i * 8);
+                out[i] = it != stack_bytes.end() ? it->second : 0;
             }
             return true;
         }
         bool fully_shadowed = true;
-        out = 0;
         for (uint8_t i = 0; i < size; ++i) {
             auto it = shadow_bytes.find(addr + i);
             if (it == shadow_bytes.end()) {
                 fully_shadowed = false;
                 break;
             }
-            out |= uint64_t(it->second) << (i * 8);
+            out[i] = it->second;
         }
-        if (fully_shadowed) return true;
-        if (!read_raw(at_pc, insn, addr, size, out)) {
+        if (fully_shadowed) {
+            return true;
+        }
+        if (!read_bytes(addr, out, size)) {
+            fail(EmuErrorKind::MemFault, at_pc, insn, addr);
             return false;
         }
+        uint64_t value = 0;
+        for (uint8_t i = 0; i < size && i < 8; ++i) {
+            value |= static_cast<uint64_t>(out[i]) << (i * 8);
+        }
+        reads.push_back({addr, size, value});
         for (uint8_t i = 0; i < size; ++i) {
             auto it = shadow_bytes.find(addr + i);
             if (it != shadow_bytes.end()) {
-                out = (out & ~(uint64_t(0xFF) << (i * 8))) |
-                      (uint64_t(it->second) << (i * 8));
+                out[i] = it->second;
             }
         }
         return true;
     }
 
-    bool write_stack(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size,
-                     uint64_t value) {
-        if (!is_stack(addr, size)) {
+    bool read_data(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size,
+                   uint64_t &out) {
+        uint8_t buf[8]{};
+        if (!read_mem(at_pc, insn, addr, size, buf)) {
+            return false;
+        }
+        uint64_t value = 0;
+        for (uint8_t i = 0; i < size; ++i) {
+            value |= static_cast<uint64_t>(buf[i]) << (i * 8);
+        }
+        out = value;
+        return true;
+    }
+
+    bool write_data(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size,
+                    unsigned __int128 value) {
+        if (addr < 0x1000 || addr > UINT64_MAX - size || size == 0 || size > 16) {
+            fail(EmuErrorKind::MemFault, at_pc, insn, addr);
+            return false;
+        }
+        if (is_stack(addr, size)) {
+            for (uint8_t i = 0; i < size; ++i) {
+                stack_bytes[addr + i] = static_cast<uint8_t>(value >> (i * 8));
+            }
+            return true;
+        }
+        // shortcut: shadow memory capped at 1 MiB; raise if runtime init needs more.
+        if (shadow_bytes.size() + size > (1u << 20)) {
             fail(EmuErrorKind::Unsupported, at_pc, insn, addr);
             return false;
         }
-        uint8_t buf[8]{};
-        for (uint8_t i = 0; i < size; ++i) buf[i] = static_cast<uint8_t>(value >> (i * 8));
-        for (uint8_t i = 0; i < size; ++i) stack_bytes[addr + i] = buf[i];
+        for (uint8_t i = 0; i < size; ++i) {
+            shadow_bytes[addr + i] = static_cast<uint8_t>(value >> (i * 8));
+        }
+        return true;
+    }
+
+    bool read_raw(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size, uint64_t &out) {
+        return read_data(at_pc, insn, addr, size, out);
+    }
+
+    bool read_vec(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size,
+                  unsigned __int128 &out) {
+        uint8_t buf[16]{};
+        if (!read_mem(at_pc, insn, addr, size, buf)) {
+            return false;
+        }
+        unsigned __int128 value = 0;
+        for (uint8_t i = 0; i < size; ++i) {
+            value |= static_cast<unsigned __int128>(buf[i]) << (i * 8);
+        }
+        out = value;
         return true;
     }
 
@@ -216,45 +283,6 @@ private:
     void set_base(size_t r, uint64_t value) {
         if (r == 31) sp = value;
         else x[r] = value;
-    }
-
-    bool read_raw(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size, uint64_t &out) {
-        if (addr < 0x1000 || addr > UINT64_MAX - size || size == 0 || size > 8) {
-            fail(EmuErrorKind::MemFault, at_pc, insn, addr);
-            return false;
-        }
-        uint8_t buf[8]{};
-        if (!read_bytes(addr, buf, size)) {
-            fail(EmuErrorKind::MemFault, at_pc, insn, addr);
-            return false;
-        }
-        uint64_t value = 0;
-        for (uint8_t i = 0; i < size; ++i) {
-            value |= static_cast<uint64_t>(buf[i]) << (i * 8);
-        }
-        reads.push_back({addr, size, value});
-        out = value;
-        return true;
-    }
-
-    bool read_vec(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size,
-                  unsigned __int128 &out) {
-        if (addr < 0x1000 || addr > UINT64_MAX - size || size == 0 || size > 16) {
-            fail(EmuErrorKind::MemFault, at_pc, insn, addr);
-            return false;
-        }
-        uint8_t buf[16]{};
-        if (!read_bytes(addr, buf, size)) {
-            fail(EmuErrorKind::MemFault, at_pc, insn, addr);
-            return false;
-        }
-        unsigned __int128 value = 0;
-        for (uint8_t i = 0; i < size; ++i) {
-            value |= static_cast<unsigned __int128>(buf[i]) << (i * 8);
-        }
-        reads.push_back({addr, size, static_cast<uint64_t>(value)});
-        out = value;
-        return true;
     }
 
     uint64_t getx(size_t r, uint32_t width) const {
@@ -344,8 +372,12 @@ private:
 
     bool finish_ldr(uint64_t at_pc, uint32_t insn, uint64_t addr, uint32_t size,
                     uint32_t opc, bool is_vec, uint8_t elem_size, size_t rt) {
-        if (!is_vec && opc == 0) {
-            return write_stack(at_pc, insn, addr, elem_size, getx(rt, elem_size * 8));
+        if (opc == 0) {
+            if (is_vec) {
+                unsigned __int128 value = rt < 32 ? v[rt] : 0;
+                return write_data(at_pc, insn, addr, elem_size, value);
+            }
+            return write_data(at_pc, insn, addr, elem_size, getx(rt, elem_size * 8));
         }
 
         if (is_vec) {
@@ -396,9 +428,18 @@ private:
 
         uint8_t elem_size = 0;
         if (is_vec) {
-            if (opc == 1 && size <= 3) {
-                elem_size = static_cast<uint8_t>(1u << size);
-            } else if (opc == 3 && size == 0) {
+            if (opc == 0 || opc == 1) {
+                if (size <= 3) {
+                    elem_size = static_cast<uint8_t>(1u << size);
+                } else {
+                    fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
+                    return false;
+                }
+            } else if (opc == 2 || opc == 3) {
+                if (size != 0) {
+                    fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
+                    return false;
+                }
                 elem_size = 16;
             } else {
                 fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
@@ -411,11 +452,22 @@ private:
         uint64_t addr = 0;
         if (unscaled) {
             uint64_t imm9 = sign_extend((insn >> 12) & 0x1FF, 9);
-            addr = base + imm9;
-        } else {
-            uint64_t imm12 = (insn >> 10) & 0xFFF;
-            addr = base + imm12 * elem_size;
+            uint32_t mode = (insn >> 10) & 3;
+            if (mode == 1) {
+                addr = base;
+            } else {
+                addr = base + imm9;
+            }
+            if (!finish_ldr(at_pc, insn, addr, size, opc, is_vec, elem_size, rt)) {
+                return false;
+            }
+            if (mode == 1 || mode == 3) {
+                set_base(rn, base + imm9);
+            }
+            return true;
         }
+        uint64_t imm12 = (insn >> 10) & 0xFFF;
+        addr = base + imm12 * elem_size;
         return finish_ldr(at_pc, insn, addr, size, opc, is_vec, elem_size, rt);
     }
 
@@ -463,7 +515,7 @@ private:
         const int64_t imm = static_cast<int64_t>(sign_extend((insn >> 15) & 0x7F, 7)) * size;
         const uint64_t base = get_base(rn);
         uint64_t address = base;
-        if (mode == 2 || mode == 3) address = static_cast<uint64_t>(base + imm);
+        if (mode != 1) address = static_cast<uint64_t>(base + imm);
         uint64_t first = 0, second = 0;
         if (load) {
             if (!read_data(at_pc, insn, address, size, first) ||
@@ -471,8 +523,8 @@ private:
             setx(rt, first, size * 8);
             setx(rt2, second, size * 8);
         } else {
-            if (!write_stack(at_pc, insn, address, size, getx(rt, size * 8)) ||
-                !write_stack(at_pc, insn, address + size, size, getx(rt2, size * 8))) return false;
+            if (!write_data(at_pc, insn, address, size, getx(rt, size * 8)) ||
+                !write_data(at_pc, insn, address + size, size, getx(rt2, size * 8))) return false;
         }
         if (mode == 1 || mode == 3) set_base(rn, static_cast<uint64_t>(base + imm));
         return true;
@@ -480,42 +532,29 @@ private:
 
     bool exec_load_exclusive(uint64_t at_pc, uint32_t insn) {
         const uint8_t size = static_cast<uint8_t>(1u << ((insn >> 30) & 3));
-        if (size != 4 && size != 8) {
-            fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
-            return true;
-        }
         const size_t rn = (insn >> 5) & 31;
         const size_t rt = insn & 31;
         uint64_t value = 0;
-        if (!read_data(at_pc, insn, get_base(rn), size, value)) return true;
+        if (!read_data(at_pc, insn, get_base(rn), size, value)) return false;
         setx(rt, value, size * 8);
         return true;
     }
 
     bool exec_store_exclusive(uint64_t at_pc, uint32_t insn) {
         const uint8_t size = static_cast<uint8_t>(1u << ((insn >> 30) & 3));
-        if (size != 4 && size != 8) {
-            fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
-            return false;
-        }
         const size_t status_reg = (insn >> 16) & 31;
         const size_t rn = (insn >> 5) & 31;
         const size_t rt = insn & 31;
-        const uint64_t addr = get_base(rn);
-        if (addr < 0x1000 || addr > UINT64_MAX - size) {
-            fail(EmuErrorKind::MemFault, at_pc, insn, addr);
-            return false;
-        }
-        const uint64_t value = getx(rt, size * 8);
-        if (is_stack(addr, size)) {
-            if (!write_stack(at_pc, insn, addr, size, value)) return false;
-        } else {
-            for (uint8_t i = 0; i < size; ++i) {
-                shadow_bytes[addr + i] = static_cast<uint8_t>(value >> (i * 8));
-            }
-        }
+        if (!write_data(at_pc, insn, get_base(rn), size, getx(rt, size * 8))) return false;
         setx(status_reg, 0, 32);
         return true;
+    }
+
+    bool exec_store_release(uint64_t at_pc, uint32_t insn) {
+        const uint8_t size = static_cast<uint8_t>(1u << ((insn >> 30) & 3));
+        const size_t rn = (insn >> 5) & 31;
+        const size_t rt = insn & 31;
+        return write_data(at_pc, insn, get_base(rn), size, getx(rt, size * 8));
     }
 
     bool step(uint64_t at_pc, uint32_t insn) {
@@ -705,6 +744,46 @@ private:
             return true;
         }
 
+        // ADD / SUB extended register
+        if ((insn & 0x1F200000u) == 0x0B200000u) {
+            bool sf = (insn >> 31) != 0;
+            uint32_t width = sf ? 64 : 32;
+            bool is_sub = ((insn >> 30) & 1) != 0;
+            bool set_flags = ((insn >> 29) & 1) != 0;
+            uint32_t option = (insn >> 13) & 7;
+            size_t rm = (insn >> 16) & 31;
+            uint32_t imm3 = (insn >> 10) & 7;
+            size_t rn = (insn >> 5) & 31;
+            size_t rd = insn & 31;
+            if (imm3 > 4) {
+                return unsupported();
+            }
+            uint64_t operand = getx(rm, 64);
+            switch (option) {
+                case 0: operand &= 0xFF; break;
+                case 1: operand &= 0xFFFF; break;
+                case 2: operand &= 0xFFFFFFFFu; break;
+                case 3: break;
+                case 4: operand = sign_extend(operand & 0xFF, 8); break;
+                case 5: operand = sign_extend(operand & 0xFFFF, 16); break;
+                case 6: operand = sign_extend(operand & 0xFFFFFFFFu, 32); break;
+                case 7: break;
+            }
+            operand <<= imm3;
+            uint64_t a = get_base(rn) & mask_width(width);
+            uint64_t b = operand & mask_width(width);
+            uint64_t res = compute_addsub(a, b, width, is_sub);
+            if (set_flags) {
+                set_addsub_flags(a, b, res, width, is_sub);
+                setx(rd, res, width);
+            } else if (sf && rd == 31) {
+                set_base(rd, res);
+            } else {
+                setx(rd, res, width);
+            }
+            return true;
+        }
+
         // Logical shifted register
         if ((insn & 0x1F000000u) == 0x0A000000u) {
             bool sf = (insn >> 31) != 0;
@@ -716,11 +795,11 @@ private:
             uint32_t imm6 = (insn >> 10) & 0x3F;
             size_t rn = (insn >> 5) & 31;
             size_t rd = insn & 31;
-            if (invert) {
-                return unsupported();
-            }
             uint64_t a = getx(rn, width);
             uint64_t b = shift_value(getx(rm, width), shift, imm6, width);
+            if (invert) {
+                b = (~b) & mask_width(width);
+            }
             uint64_t res = 0;
             switch (opc) {
                 case 0:
@@ -860,13 +939,150 @@ private:
             return true;
         }
 
+        // MADD / MSUB
+        if ((insn & 0x1F200000u) == 0x1B000000u) {
+            bool sf = (insn >> 31) != 0;
+            uint32_t width = sf ? 64 : 32;
+            bool is_sub = ((insn >> 15) & 1) != 0;
+            size_t rm = (insn >> 16) & 31;
+            size_t ra = (insn >> 10) & 31;
+            size_t rn = (insn >> 5) & 31;
+            size_t rd = insn & 31;
+            uint64_t a = getx(rn, width);
+            uint64_t b = getx(rm, width);
+            uint64_t c = getx(ra, width);
+            uint64_t prod = (a * b) & mask_width(width);
+            uint64_t res = (is_sub ? (c - prod) : (c + prod)) & mask_width(width);
+            setx(rd, res, width);
+            return true;
+        }
+
+        // UDIV / SDIV
+        if ((insn & 0x7FE0FC00u) == 0x1AC00800u ||
+            (insn & 0x7FE0FC00u) == 0x1AC00C00u) {
+            bool sf = (insn >> 31) != 0;
+            uint32_t width = sf ? 64 : 32;
+            bool is_signed = ((insn & 0x7FE0FC00u) == 0x1AC00C00u);
+            size_t rm = (insn >> 16) & 31;
+            size_t rn = (insn >> 5) & 31;
+            size_t rd = insn & 31;
+            uint64_t a = getx(rn, width);
+            uint64_t b = getx(rm, width);
+            uint64_t res = 0;
+            if (b != 0) {
+                if (is_signed) {
+                    if (width == 64) {
+                        int64_t sa = static_cast<int64_t>(a);
+                        int64_t sb = static_cast<int64_t>(b);
+                        res = (sa == INT64_MIN && sb == -1)
+                                  ? a
+                                  : static_cast<uint64_t>(sa / sb);
+                    } else {
+                        int32_t sa = static_cast<int32_t>(a);
+                        int32_t sb = static_cast<int32_t>(b);
+                        res = (sa == INT32_MIN && sb == -1)
+                                  ? a
+                                  : static_cast<uint32_t>(sa / sb);
+                    }
+                } else {
+                    res = a / b;
+                }
+            }
+            setx(rd, res, width);
+            return true;
+        }
+
+        // LSLV / LSRV / ASRV / RORV
+        if ((insn & 0x7FE0FC00u) == 0x1AC02000u ||
+            (insn & 0x7FE0FC00u) == 0x1AC02400u ||
+            (insn & 0x7FE0FC00u) == 0x1AC02800u ||
+            (insn & 0x7FE0FC00u) == 0x1AC02C00u) {
+            bool sf = (insn >> 31) != 0;
+            uint32_t width = sf ? 64 : 32;
+            uint32_t kind = (insn >> 10) & 0x3F;
+            size_t rm = (insn >> 16) & 31;
+            size_t rn = (insn >> 5) & 31;
+            size_t rd = insn & 31;
+            uint32_t amount = static_cast<uint32_t>(getx(rm, width)) & (width - 1);
+            uint32_t shift_type = (kind - 8) & 3;
+            uint64_t res = shift_value(getx(rn, width), shift_type, amount, width);
+            setx(rd, res, width);
+            return true;
+        }
+
+        // CLZ / CLS / RBIT / REV / REV16 / REV32
+        if ((insn & 0x7FE00000u) == 0x5AC00000u) {
+            bool sf = (insn >> 31) != 0;
+            uint32_t width = sf ? 64 : 32;
+            uint32_t opcode = (insn >> 10) & 0x3F;
+            size_t rn = (insn >> 5) & 31;
+            size_t rd = insn & 31;
+            uint64_t v = getx(rn, width);
+            uint64_t res = 0;
+            switch (opcode) {
+                case 0: // RBIT
+                    for (uint32_t i = 0; i < width; ++i) {
+                        res |= ((v >> i) & 1) << (width - 1 - i);
+                    }
+                    break;
+                case 1: // REV16
+                    for (uint32_t i = 0; i < width / 16; ++i) {
+                        uint64_t half = (v >> (i * 16)) & 0xFFFF;
+                        res |= (((half & 0xFF) << 8) | (half >> 8)) << (i * 16);
+                    }
+                    break;
+                case 2: // REV32
+                    for (uint32_t i = 0; i < width / 32; ++i) {
+                        uint32_t word = static_cast<uint32_t>(v >> (i * 32));
+                        res |= static_cast<uint64_t>(__builtin_bswap32(word)) << (i * 32);
+                    }
+                    break;
+                case 3: // REV
+                    res = width == 64 ? __builtin_bswap64(v)
+                                      : __builtin_bswap32(static_cast<uint32_t>(v));
+                    break;
+                case 4: // CLZ
+                    if (v == 0) {
+                        res = width;
+                    } else {
+                        res = static_cast<uint64_t>(__builtin_clzll(v << (64 - width)));
+                    }
+                    break;
+                case 5: // CLS
+                    {
+                        uint64_t sign = (v >> (width - 1)) & 1;
+                        uint32_t count = 0;
+                        for (int i = static_cast<int>(width) - 2; i >= 0; --i) {
+                            if (((v >> i) & 1) == sign) {
+                                ++count;
+                            } else {
+                                break;
+                            }
+                        }
+                        res = count;
+                    }
+                    break;
+                default:
+                    return unsupported();
+            }
+            setx(rd, res, width);
+            return true;
+        }
+
         // Load/store register unsigned immediate / unscaled
+        // Load/store exclusive, acquire, release
         if ((insn & 0x3F7F0000u) == 0x085F0000u) {
             return exec_load_exclusive(at_pc, insn);
         }
-        if ((insn & 0x3F600000u) == 0x08000000u &&
-            ((insn >> 16) & 31) != 31 && ((insn >> 10) & 31) == 31) {
-            return exec_store_exclusive(at_pc, insn);
+        if ((insn & 0x3F600000u) == 0x08000000u) {
+            const uint32_t kind = (insn >> 10) & 0x3F;
+            const uint32_t status = (insn >> 16) & 31;
+            if (kind == 0x1F || (kind == 0x3F && status != 31)) {
+                return exec_store_exclusive(at_pc, insn);
+            }
+            if (kind == 0x3F && status == 31) {
+                return exec_store_release(at_pc, insn);
+            }
         }
         if ((insn & 0x3A000000u) == 0x28000000u) {
             return exec_pair(at_pc, insn);
@@ -956,6 +1172,26 @@ std::string EmuError::str() const {
             break;
     }
     return buf;
+}
+
+std::string EmuError::context() const {
+    std::string out;
+    char buf[48];
+    for (int i = 0; i < 31; ++i) {
+        std::snprintf(buf, sizeof(buf), "x%d=%llX ", i,
+                      static_cast<unsigned long long>(regs[i]));
+        out += buf;
+    }
+    std::snprintf(buf, sizeof(buf), "sp=%llX trace=[",
+                  static_cast<unsigned long long>(sp));
+    out += buf;
+    for (uint8_t i = 0; i < trace_count; ++i) {
+        std::snprintf(buf, sizeof(buf), "%llX:%08X ",
+                      static_cast<unsigned long long>(trace[i].pc), trace[i].insn);
+        out += buf;
+    }
+    out += "]";
+    return out;
 }
 
 EmuResult emulate(const Memory &mem, uint64_t entry, const std::vector<uint64_t> &args,

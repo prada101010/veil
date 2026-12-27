@@ -33,14 +33,26 @@ enum class EmuErrorKind {
     CallDepth,
 };
 
+struct EmuTraceEntry {
+    uint64_t pc = 0;
+    uint32_t insn = 0;
+};
+
 struct EmuError {
+    static constexpr uint8_t kTraceLen = 12;
+
     EmuErrorKind kind = EmuErrorKind::None;
     uint64_t pc = 0;
     uint32_t insn = 0;
     uint64_t target = 0;
+    uint64_t regs[31]{};
+    uint64_t sp = 0;
+    uint8_t trace_count = 0;
+    EmuTraceEntry trace[kTraceLen]{};
 
     bool ok() const { return kind == EmuErrorKind::None; }
     std::string str() const;
+    std::string context() const;
 };
 
 struct EmuResult {
