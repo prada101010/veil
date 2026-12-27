@@ -116,6 +116,13 @@ void test_emulator() {
     CHECK(result.ok);
     CHECK(result.out.reads.empty());
 
+    // The affected helper uses STP with a positive SP-relative offset.
+    mem.put_insn(0x1060, 0xA90157F6u); // stp x22, x21, [sp, #16]
+    mem.put_insn(0x1064, 0xD65F03C0u);
+    result = emulate(mem, 0x1060, {}, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.reads.empty());
+
     // Step limit.
     mem.put_insn(0x1030, 0x14000000u); // b 0x1030
     result = emulate(mem, 0x1030, {}, exec, 8);

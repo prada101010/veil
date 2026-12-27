@@ -82,7 +82,7 @@ public:
         uint32_t max_steps)
         : mem(memory), exec(exec_ranges), max_steps_(max_steps) {
         std::fill(std::begin(x), std::end(x), 0);
-        sp = kStackTop;
+        sp = kStackBottom + 0x8000;
         for (auto &v : v) {
             v = 0;
         }
