@@ -136,6 +136,7 @@ private:
     const uint32_t max_steps_;
     std::vector<std::pair<uint64_t, uint64_t>> call_stack;
     std::map<uint64_t, uint8_t> stack_bytes;
+    std::map<uint64_t, uint8_t> shadow_bytes;
 
     bool in_exec(uint64_t addr) const {
         for (const auto &r : exec) {
@@ -174,7 +175,27 @@ private:
             }
             return true;
         }
-        return read_raw(at_pc, insn, addr, size, out);
+        if (!read_raw(at_pc, insn, addr, size, out)) {
+            bool complete = true;
+            out = 0;
+            for (uint8_t i = 0; i < size; ++i) {
+                auto it = shadow_bytes.find(addr + i);
+                if (it == shadow_bytes.end()) {
+                    complete = false;
+                    break;
+                }
+                out |= uint64_t(it->second) << (i * 8);
+            }
+            if (!complete) return false;
+        }
+        for (uint8_t i = 0; i < size; ++i) {
+            auto it = shadow_bytes.find(addr + i);
+            if (it != shadow_bytes.end()) {
+                out = (out & ~(uint64_t(0xFF) << (i * 8))) |
+                      (uint64_t(it->second) << (i * 8));
+            }
+        }
+        return true;
     }
 
     bool write_stack(uint64_t at_pc, uint32_t insn, uint64_t addr, uint8_t size,
@@ -434,6 +455,32 @@ private:
         uint64_t value = 0;
         if (!read_data(at_pc, insn, get_base(rn), size, value)) return true;
         setx(rt, value, size * 8);
+        return true;
+    }
+
+    bool exec_store_exclusive(uint64_t at_pc, uint32_t insn) {
+        const uint8_t size = static_cast<uint8_t>(1u << ((insn >> 30) & 3));
+        if (size != 4 && size != 8) {
+            fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
+            return false;
+        }
+        const size_t status_reg = (insn >> 16) & 31;
+        const size_t rn = (insn >> 5) & 31;
+        const size_t rt = insn & 31;
+        const uint64_t addr = get_base(rn);
+        if (addr < 0x1000 || addr > UINT64_MAX - size) {
+            fail(EmuErrorKind::MemFault, at_pc, insn, addr);
+            return false;
+        }
+        const uint64_t value = getx(rt, size * 8);
+        if (is_stack(addr, size)) {
+            if (!write_stack(at_pc, insn, addr, size, value)) return false;
+        } else {
+            for (uint8_t i = 0; i < size; ++i) {
+                shadow_bytes[addr + i] = static_cast<uint8_t>(value >> (i * 8));
+            }
+        }
+        setx(status_reg, 0, 32);
         return true;
     }
 
@@ -777,6 +824,10 @@ private:
         // Load/store register unsigned immediate / unscaled
         if ((insn & 0x3F7F0000u) == 0x085F0000u) {
             return exec_load_exclusive(at_pc, insn);
+        }
+        if ((insn & 0x3F600000u) == 0x08000000u &&
+            ((insn >> 16) & 31) != 31 && ((insn >> 10) & 31) == 31) {
+            return exec_store_exclusive(at_pc, insn);
         }
         if ((insn & 0x3A000000u) == 0x28000000u) {
             return exec_pair(at_pc, insn);

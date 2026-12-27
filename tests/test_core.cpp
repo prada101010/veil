@@ -134,6 +134,20 @@ void test_emulator() {
     CHECK(result.out.x0 == 0x8877665544332211ULL);
     CHECK(result.out.reads.size() == 1);
 
+    // STXR is shadowed inside the emulator; it must not mutate supplied memory.
+    mem.put_u64(0x3010, 0x1111222233334444ULL);
+    mem.put_insn(0x1080, 0xC808FE60u); // stxr w8, x0, [x19]
+    mem.put_insn(0x1084, 0xC85FFE60u); // ldaxr x0, [x19]
+    mem.put_insn(0x1088, 0xD65F03C0u);
+    regs[0] = 0xAABBCCDDEEFF0011ULL;
+    regs[19] = 0x3010;
+    result = emulate(mem, 0x1080, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0xAABBCCDDEEFF0011ULL);
+    uint64_t unchanged = 0;
+    CHECK(mem.read(0x3010, &unchanged, sizeof(unchanged)));
+    CHECK(unchanged == 0x1111222233334444ULL);
+
     // Step limit.
     mem.put_insn(0x1030, 0x14000000u); // b 0x1030
     result = emulate(mem, 0x1030, {}, exec, 8);
