@@ -1,0 +1,223 @@
+#include "core/aim.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace esp {
+
+namespace {
+
+constexpr uint32_t FIRE_METHOD_STEPS = 4096;
+constexpr float kPi = 3.14159265358979323846f;
+
+std::optional<bool> read_bool_field(const ProcessMem &mem, uint64_t addr) {
+    uint8_t value = 0;
+    if (!mem.read_u8(addr, value)) {
+        return std::nullopt;
+    }
+    return value != 0;
+}
+
+std::optional<uint32_t> read_u32_field(const ProcessMem &mem, uint64_t addr) {
+    uint32_t value = 0;
+    if (!mem.read_u32(addr, value)) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::optional<float> read_finite_f32_field(const ProcessMem &mem, uint64_t addr) {
+    float value = 0.0f;
+    if (!mem.read_f32(addr, value) || !std::isfinite(value)) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+bool quat_close(const Quat &a, const Quat &b, float dot_threshold) {
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    return std::fabs(dot) >= dot_threshold;
+}
+
+} // namespace
+
+FireSnapshot FireSnapshot::capture(const ProcessMem &mem, uint64_t local) {
+    FireSnapshot snap;
+    snap.last_fire_btn_down_time =
+        read_finite_f32_field(mem, local + OFF_LAST_FIRE_BTN_DOWN_TIME);
+    snap.last_smart_fire_time = read_finite_f32_field(mem, local + OFF_LAST_SMART_FIRE_TIME);
+    snap.is_last_smart_fire = read_bool_field(mem, local + OFF_IS_LAST_SMART_FIRE);
+    snap.aim_count = read_u32_field(mem, local + OFF_AIM_COUNT);
+    snap.call_set_aim_rotation_count =
+        read_u32_field(mem, local + OFF_CALL_SET_AIM_ROTATION_COUNT);
+    snap.next_fire_action_from_aux_button =
+        read_bool_field(mem, local + OFF_NEXT_FIRE_ACTION_FROM_AUX_BUTTON);
+
+    EmuOutcome out;
+    if (call_method(mem, RVA_GET_LAST_START_FIRE_TIME, {local}, FIRE_METHOD_STEPS, out) &&
+        std::isfinite(out.s0)) {
+        snap.last_start_fire_time = out.s0;
+    }
+    if (call_method(mem, RVA_GET_IS_PREPARE_ATTACK, {local}, FIRE_METHOD_STEPS, out)) {
+        snap.is_prepare_attack = (out.x0 & 0xFF) != 0;
+    }
+    return snap;
+}
+
+FireDelta diff_fire(const FireSnapshot &prev, const FireSnapshot &cur) {
+    FireDelta delta;
+    auto f_changed = [](const std::optional<float> &a, const std::optional<float> &b) {
+        return a && b && std::isfinite(*a) && std::isfinite(*b) && *a != *b;
+    };
+    if (f_changed(prev.last_fire_btn_down_time, cur.last_fire_btn_down_time)) {
+        delta.changed.push_back("LastFireBtnDownTime");
+    }
+    if (f_changed(prev.last_smart_fire_time, cur.last_smart_fire_time)) {
+        delta.changed.push_back("LastSmartFireTime");
+    }
+    if (prev.is_last_smart_fire != cur.is_last_smart_fire) {
+        delta.changed.push_back("IsLastSmartFire");
+    }
+    if (prev.next_fire_action_from_aux_button != cur.next_fire_action_from_aux_button) {
+        delta.changed.push_back("NextFireActionFromAuxButton");
+    }
+    if (f_changed(prev.last_start_fire_time, cur.last_start_fire_time)) {
+        delta.changed.push_back("LastStartFireTime");
+    }
+    // AimCount / CallSetAimRotationCount bergerak juga saat kamera digeser,
+    // jadi hanya diagnostik dan tidak boleh memicu snap.
+    delta.prepare_attack = cur.is_prepare_attack == true;
+    return delta;
+}
+
+FireTracker::FireTracker(std::chrono::milliseconds hold) : hold_(hold) {}
+
+bool FireTracker::update(const FireSnapshot &snap, FireClock::time_point now) {
+    FireDelta delta = prev_ ? diff_fire(*prev_, snap) : FireDelta{};
+    prev_ = snap;
+    if (!delta.empty()) {
+        armed_until_ = now + hold_;
+    }
+    last_delta_ = std::move(delta);
+    return armed(now);
+}
+
+bool FireTracker::armed(FireClock::time_point now) const {
+    return armed_until_ && now < *armed_until_;
+}
+
+void FireTracker::reset() {
+    prev_.reset();
+    armed_until_.reset();
+    last_delta_ = FireDelta{};
+}
+
+std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReader &reader,
+                                           const std::vector<EspEntity> &entities,
+                                           const Vec3 &origin, const Quat &aim, float fov_deg,
+                                           HitPart part, bool ignore_knockdown) {
+    if (!origin.is_finite()) {
+        return std::nullopt;
+    }
+    auto aim_unit = aim.forward().normalized();
+    if (!aim_unit) {
+        return std::nullopt;
+    }
+    Vec3 aim_forward = *aim_unit;
+    fov_deg = std::clamp(fov_deg, 1.0f, 180.0f);
+    const float max_angle = fov_deg * kPi / 180.0f;
+
+    std::optional<AimTarget> best;
+    for (const auto &entity : entities) {
+        // Fail-closed: hanya musuh yang sudah lolos team check dan terlihat.
+        if (!entity.visible) {
+            continue;
+        }
+        if (ignore_knockdown && entity.knocked) {
+            continue;
+        }
+        auto check = player_hit_part_position(mem, reader, entity.player, part, entity.root,
+                                              entity.head, false);
+        if (!check.world) {
+            continue;
+        }
+        Vec3 dir = check.world->sub(origin);
+        float distance = dir.length();
+        auto dir_norm = dir.normalized();
+        if (!std::isfinite(distance) || !dir_norm) {
+            continue;
+        }
+        float dot = std::clamp(aim_forward.dot(*dir_norm), -1.0f, 1.0f);
+        float angle = std::acos(dot);
+        if (angle > max_angle) {
+            continue;
+        }
+        auto rotation = Quat::look_rotation(*dir_norm, Vec3{0.0f, 1.0f, 0.0f});
+        if (!rotation) {
+            continue;
+        }
+        bool better = !best;
+        if (best) {
+            if (angle < best->angle_rad - 1e-5f) {
+                better = true;
+            } else if (std::fabs(angle - best->angle_rad) <= 1e-5f &&
+                       distance < best->distance) {
+                better = true;
+            }
+        }
+        if (better) {
+            AimTarget target;
+            target.player = entity.player;
+            target.position = *check.world;
+            target.rotation = *rotation;
+            target.angle_rad = angle;
+            target.distance = distance;
+            target.handle = check.handle;
+            best = target;
+        }
+    }
+    return best;
+}
+
+bool SilentAimWriter::apply(ProcessMem &mem, uint64_t local, const Quat &rotation) {
+    auto current = current_aim(mem, local);
+    if (!current) {
+        return false;
+    }
+    auto normalized = rotation.normalized();
+    if (!normalized) {
+        return false;
+    }
+    if (!original_) {
+        original_ = *current;
+    }
+    if (quat_close(*current, *normalized, 0.999999f)) {
+        written_ = *normalized;
+        return true;
+    }
+    if (!write_aim(mem, local, *normalized)) {
+        return false;
+    }
+    written_ = *normalized;
+    wrote_once_ = true;
+    return true;
+}
+
+void SilentAimWriter::release(ProcessMem &mem, uint64_t local) {
+    if (original_ && written_) {
+        auto current = current_aim(mem, local);
+        if (current && quat_close(*current, *written_, 0.999f)) {
+            write_aim(mem, local, *original_);
+        }
+    }
+    reset();
+}
+
+void SilentAimWriter::reset() {
+    original_.reset();
+    written_.reset();
+    wrote_once_ = false;
+}
+
+} // namespace esp

@@ -1,0 +1,25 @@
+#pragma once
+
+#include <atomic>
+
+namespace esp {
+
+struct EspOptions {
+    std::atomic<bool> esp_enabled{true};
+    std::atomic<bool> show_box{true};
+    std::atomic<bool> show_name{true};
+    std::atomic<bool> show_health{true};
+    std::atomic<bool> show_distance{true};
+    std::atomic<bool> show_weapon{true};
+    std::atomic<bool> show_alert{true};
+    std::atomic<bool> visible_only{false};
+    std::atomic<bool> ignore_knockdown{true};
+    std::atomic<bool> silent_aim{true};
+    std::atomic<float> aim_fov{60.0f};
+    std::atomic<int> aim_part{0};
+    std::atomic<bool> request_reset_guest{false};
+};
+
+int run_overlay(int forced_pid, EspOptions &options);
+
+} // namespace esp

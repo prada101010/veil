@@ -1,0 +1,70 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Host tests
+        run: |
+          set -euo pipefail
+          g++ -std=c++20 -O2 -Wall -Wextra -Isrc \
+            tests/test_core.cpp src/core/*.cpp -o /tmp/veil_tests
+          /tmp/veil_tests
+
+      - name: Set up NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+          add-to-path: true
+
+      - name: Build arm64 release
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${{ steps.ndk.outputs.ndk-path }}"
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+
+      - name: Stage binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build/veil dist/veil-arm64
+          chmod 0755 dist/veil-arm64
+          file dist/veil-arm64
+          ls -lh dist/veil-arm64
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: veil-arm64
+          path: dist/veil-arm64
+          if-no-files-found: error
+
+      - name: Attach binary to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/veil-arm64
+          generate_release_notes: true

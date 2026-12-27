@@ -1,0 +1,1648 @@
+#include "core/game.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <set>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace esp {
+
+namespace {
+
+constexpr uint64_t OFF_ARRAY_DATA = 0x20;
+constexpr uint64_t OFF_ARRAY_LENGTH = 0x18;
+constexpr uint64_t OFF_LIST_ITEMS = 0x10;
+constexpr uint64_t OFF_LIST_SIZE = 0x18;
+constexpr uint64_t OFF_HASHSET_SLOTS = 0x18;
+constexpr uint64_t OFF_HASHSET_COUNT = 0x20;
+constexpr uint64_t OFF_HASHSET_LAST_INDEX = 0x28;
+constexpr uint64_t HASHSET_SLOT_STRIDE = 16;
+constexpr uint64_t HASHSET_SLOT_VALUE = 8;
+constexpr uint64_t OFF_BITARRAY_VALUE = 0x10;
+constexpr uint64_t OFF_BITARRAY_INITIAL = 0x14;
+constexpr uint64_t OFF_BITARRAY_MODE = 0x18;
+constexpr size_t MAX_COLLECTION_ENTRIES = 4096;
+constexpr uint32_t MAX_PLAYER_METHOD_STEPS = 4096;
+constexpr uint32_t MAX_STATIC_METHOD_STEPS = 200000;
+constexpr uint32_t MAX_WEAPON_NAME_STEPS = 20000;
+
+std::string fmt(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    va_list copy;
+    va_copy(copy, args);
+    int n = std::vsnprintf(nullptr, 0, format, copy);
+    va_end(copy);
+    std::string out;
+    if (n > 0) {
+        out.resize(static_cast<size_t>(n) + 1);
+        std::vsnprintf(out.data(), out.size(), format, args);
+        out.resize(static_cast<size_t>(n));
+    }
+    va_end(args);
+    return out;
+}
+
+std::optional<bool> emu_bool(const ProcessMem &mem, uint64_t rva, uint64_t player,
+                             std::vector<std::string> &notes) {
+    EmuOutcome out;
+    std::string err;
+    if (!call_method(mem, rva, {player}, MAX_PLAYER_METHOD_STEPS, out, &err)) {
+        notes.push_back(err);
+        return std::nullopt;
+    }
+    return (out.x0 & 0xFF) != 0;
+}
+
+std::optional<int32_t> emu_i32(const ProcessMem &mem, uint64_t rva, uint64_t player,
+                               std::vector<std::string> &notes) {
+    EmuOutcome out;
+    std::string err;
+    if (!call_method(mem, rva, {player}, MAX_PLAYER_METHOD_STEPS, out, &err)) {
+        notes.push_back(err);
+        return std::nullopt;
+    }
+    return static_cast<int32_t>(static_cast<uint32_t>(out.x0));
+}
+
+std::optional<size_t> bounded_count(int32_t size, uint64_t array_len) {
+    if (size <= 0 || array_len == 0) {
+        return std::nullopt;
+    }
+    uint64_t s = static_cast<uint64_t>(size);
+    uint64_t len = std::min<uint64_t>(array_len, SIZE_MAX);
+    return static_cast<size_t>(std::min<uint64_t>(std::min(s, len), MAX_COLLECTION_ENTRIES));
+}
+
+void push_unique_player(const ProcessMem &mem, std::vector<uint64_t> &out, uint64_t player) {
+    if (!player_is_plausible(mem, player)) {
+        return;
+    }
+    if (std::find(out.begin(), out.end(), player) == out.end()) {
+        out.push_back(player);
+    }
+}
+
+void collect_list(const ProcessMem &mem, uint64_t list, const std::string &label,
+                  std::vector<uint64_t> &out, std::vector<std::string> &notes) {
+    if (!is_user_ptr(list)) {
+        notes.push_back(label + ": pointer list invalid");
+        return;
+    }
+    uint64_t items = 0;
+    int32_t size = 0;
+    if (!mem.read_u64(list + OFF_LIST_ITEMS, items)) {
+        notes.push_back(label + ": gagal baca _items");
+        return;
+    }
+    if (!mem.read_i32(list + OFF_LIST_SIZE, size)) {
+        notes.push_back(label + ": gagal baca _size");
+        return;
+    }
+    if (!is_user_ptr(items)) {
+        if (size > 0) {
+            notes.push_back(fmt("%s: _items invalid (size=%d)", label.c_str(), size));
+        }
+        return;
+    }
+    uint64_t array_len = 0;
+    if (!mem.read_u64(items + OFF_ARRAY_LENGTH, array_len)) {
+        notes.push_back(label + ": gagal baca array length");
+        return;
+    }
+    auto n = bounded_count(size, array_len);
+    if (!n) {
+        notes.push_back(fmt("%s: kosong/ukuran invalid (size=%d len=%llu)", label.c_str(), size,
+                            static_cast<unsigned long long>(array_len)));
+        return;
+    }
+    size_t before = out.size();
+    size_t read_count = 0;
+    for (size_t i = 0; i < *n; ++i) {
+        uint64_t ptr = 0;
+        if (!mem.read_u64(items + OFF_ARRAY_DATA + static_cast<uint64_t>(i) * 8, ptr)) {
+            break;
+        }
+        ++read_count;
+        push_unique_player(mem, out, ptr);
+    }
+    notes.push_back(fmt("%s: size=%d len=%llu read=%zu +%zu", label.c_str(), size,
+                        static_cast<unsigned long long>(array_len), read_count,
+                        out.size() - before));
+}
+
+void collect_hashset(const ProcessMem &mem, uint64_t set, const std::string &label,
+                     std::vector<uint64_t> &out, std::vector<std::string> &notes) {
+    if (!is_user_ptr(set)) {
+        notes.push_back(label + ": pointer hashset invalid");
+        return;
+    }
+    uint64_t slots = 0;
+    int32_t count = 0;
+    int32_t last_index = 0;
+    if (!mem.read_u64(set + OFF_HASHSET_SLOTS, slots)) {
+        notes.push_back(label + ": gagal baca _slots");
+        return;
+    }
+    if (!mem.read_i32(set + OFF_HASHSET_COUNT, count)) {
+        notes.push_back(label + ": gagal baca _count");
+        return;
+    }
+    if (!mem.read_i32(set + OFF_HASHSET_LAST_INDEX, last_index)) {
+        notes.push_back(label + ": gagal baca _lastIndex");
+        return;
+    }
+    if (count <= 0 || last_index < 0) {
+        notes.push_back(fmt("%s: count=%d lastIndex=%d", label.c_str(), count, last_index));
+        return;
+    }
+    if (!is_user_ptr(slots)) {
+        notes.push_back(label + ": _slots invalid");
+        return;
+    }
+    uint64_t array_len = 0;
+    if (!mem.read_u64(slots + OFF_ARRAY_LENGTH, array_len)) {
+        notes.push_back(label + ": gagal baca slots length");
+        return;
+    }
+    int64_t last_plus_one = static_cast<int64_t>(last_index) + 1;
+    int32_t bounded_size = last_plus_one > INT32_MAX ? INT32_MAX : static_cast<int32_t>(last_plus_one);
+    auto n = bounded_count(bounded_size, array_len);
+    if (!n) {
+        notes.push_back(label + ": ukuran slots invalid");
+        return;
+    }
+    size_t before = out.size();
+    size_t read_count = 0;
+    for (size_t i = 0; i < *n; ++i) {
+        uint64_t addr = slots + OFF_ARRAY_DATA +
+                        static_cast<uint64_t>(i) * HASHSET_SLOT_STRIDE + HASHSET_SLOT_VALUE;
+        uint64_t ptr = 0;
+        if (!mem.read_u64(addr, ptr)) {
+            break;
+        }
+        ++read_count;
+        push_unique_player(mem, out, ptr);
+    }
+    notes.push_back(fmt("%s: count=%d lastIndex=%d len=%llu read=%zu +%zu", label.c_str(), count,
+                        last_index, static_cast<unsigned long long>(array_len), read_count,
+                        out.size() - before));
+}
+
+std::optional<BitArrayBool> read_bitarray_bool(const ProcessMem &mem, uint64_t field_addr) {
+    uint64_t ptr = 0;
+    if (!mem.read_u64(field_addr, ptr) || !is_user_ptr(ptr)) {
+        return std::nullopt;
+    }
+    BitArrayBool b;
+    uint8_t initial = 0;
+    if (!mem.read_u32(ptr + OFF_BITARRAY_VALUE, b.value)) return std::nullopt;
+    if (!mem.read_u8(ptr + OFF_BITARRAY_INITIAL, initial)) return std::nullopt;
+    if (!mem.read_u32(ptr + OFF_BITARRAY_MODE, b.mode)) return std::nullopt;
+    b.initial = initial != 0;
+    return b;
+}
+
+bool head_fallback_candidate_allowed(const Vec3 &root, const Vec3 &pos) {
+    if (!pos.is_finite()) {
+        return false;
+    }
+    float dx = pos.x - root.x;
+    float dz = pos.z - root.z;
+    float horizontal_sq = dx * dx + dz * dz;
+    float dy = pos.y - root.y;
+    return horizontal_sq <= 1.25f * 1.25f && dy >= 0.25f && dy <= 3.2f;
+}
+
+std::optional<std::pair<uint64_t, Vec3>> pick_head_fallback(
+    const Vec3 &root, const std::vector<std::pair<uint64_t, Vec3>> &candidates) {
+    std::optional<std::pair<uint64_t, Vec3>> best;
+    for (const auto &candidate : candidates) {
+        if (!head_fallback_candidate_allowed(root, candidate.second)) {
+            continue;
+        }
+        if (!best || candidate.second.y > best->second.y) {
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+std::optional<uint64_t> getter_managed_transform(const ProcessMem &mem, uint64_t player,
+                                                 const char *label, uint64_t rva,
+                                                 std::vector<std::string> &notes) {
+    EmuOutcome out;
+    std::string err;
+    if (!call_method(mem, rva, {player}, MAX_PLAYER_METHOD_STEPS, out, &err)) {
+        notes.push_back(std::string(label) + ": " + err);
+        return std::nullopt;
+    }
+    if (!is_user_ptr(out.x0)) {
+        notes.push_back(fmt("%s: hasil 0x%llX bukan pointer", label,
+                            static_cast<unsigned long long>(out.x0)));
+        return std::nullopt;
+    }
+    return out.x0;
+}
+
+std::string trim_ascii(const std::string &in) {
+    size_t begin = 0;
+    while (begin < in.size() && (in[begin] == ' ' || in[begin] == '\t' || in[begin] == '\r' ||
+                                 in[begin] == '\n')) {
+        ++begin;
+    }
+    size_t end = in.size();
+    while (end > begin && (in[end - 1] == ' ' || in[end - 1] == '\t' || in[end - 1] == '\r' ||
+                           in[end - 1] == '\n')) {
+        --end;
+    }
+    return in.substr(begin, end - begin);
+}
+
+bool try_managed_camera(const ProcessMem &mem, const TransformReader &reader, uint64_t managed,
+                        const std::string &label, uint64_t field_offset, CameraMatrix &out,
+                        std::string &why) {
+    if (!is_user_ptr(managed) || (managed & 7) != 0) {
+        why = fmt("%s: pointer camera invalid (0x%llX)", label.c_str(),
+                  static_cast<unsigned long long>(managed));
+        return false;
+    }
+    auto native = managed_to_native(mem, managed);
+    if (!native) {
+        why = fmt("%s: managed camera 0x%llX tanpa m_CachedPtr", label.c_str(),
+                  static_cast<unsigned long long>(managed));
+        return false;
+    }
+    std::array<uint64_t, 2> offsets = {OFF_CAMERA_MATRIX_202X, OFF_CAMERA_MATRIX_UNITY6};
+    auto layout = reader.layout();
+    if (layout && *layout == UNITY_6_LAYOUT) {
+        offsets = {OFF_CAMERA_MATRIX_UNITY6, OFF_CAMERA_MATRIX_202X};
+    }
+    for (uint64_t off : offsets) {
+        float matrix[16]{};
+        if (mem.read(*native + off, matrix, sizeof(matrix)) && valid_view_proj(matrix)) {
+            out.valid = true;
+            std::memcpy(out.m, matrix, sizeof(matrix));
+            out.managed_camera = managed;
+            out.native_camera = *native;
+            out.field_offset = field_offset;
+            out.matrix_offset = off;
+            out.source = fmt("%s/%s+0x%llX", label.c_str(), reader.layout_name(),
+                             static_cast<unsigned long long>(off));
+            return true;
+        }
+    }
+    why = fmt("%s: native camera 0x%llX tidak punya matriks view-proj valid di +0x100/+0xF0",
+              label.c_str(), static_cast<unsigned long long>(*native));
+    return false;
+}
+
+struct CommandResult {
+    bool started = false;
+    bool ok = false;
+    int status = -1;
+    std::string output;
+};
+
+// fork/exec langsung tanpa shell; hanya syscall async-signal-safe di child.
+CommandResult run_command(const std::vector<const char *> &args, bool capture,
+                          bool merge_stderr) {
+    CommandResult result;
+    if (args.empty() || args.size() >= 16) {
+        return result;
+    }
+    char *cargv[16] = {};
+    for (size_t i = 0; i < args.size(); ++i) {
+        cargv[i] = const_cast<char *>(args[i]);
+    }
+    int pipefd[2] = {-1, -1};
+    if (capture && pipe(pipefd) != 0) {
+        return result;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (capture) {
+            dup2(pipefd[1], STDOUT_FILENO);
+            if (merge_stderr) {
+                dup2(pipefd[1], STDERR_FILENO);
+            } else {
+                int nullfd = open("/dev/null", O_WRONLY);
+                if (nullfd >= 0) {
+                    dup2(nullfd, STDERR_FILENO);
+                    if (nullfd > STDERR_FILENO) close(nullfd);
+                }
+            }
+            close(pipefd[0]);
+            if (pipefd[1] > STDERR_FILENO) close(pipefd[1]);
+        } else {
+            int nullfd = open("/dev/null", O_RDWR);
+            if (nullfd >= 0) {
+                dup2(nullfd, STDOUT_FILENO);
+                dup2(nullfd, STDERR_FILENO);
+                if (nullfd > STDERR_FILENO) close(nullfd);
+            }
+        }
+        execv(cargv[0], cargv);
+        _exit(127);
+    }
+    if (capture) {
+        close(pipefd[1]);
+    }
+    if (pid < 0) {
+        if (capture) {
+            close(pipefd[0]);
+        }
+        return result;
+    }
+    result.started = true;
+    if (capture) {
+        char buf[512];
+        while (true) {
+            ssize_t n = read(pipefd[0], buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            if (result.output.size() < 65536) {
+                size_t room = 65536 - result.output.size();
+                result.output.append(buf, std::min(static_cast<size_t>(n), room));
+            }
+        }
+        close(pipefd[0]);
+    }
+    int status = 0;
+    pid_t waited = 0;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited == pid) {
+        result.status = status;
+        result.ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    return result;
+}
+
+bool valid_component(const std::string &component) {
+    const std::string prefix = std::string(GAME_PACKAGE) + "/";
+    if (component.rfind(prefix, 0) != 0 || component.find('/') != prefix.size() - 1) {
+        // Allow additional slashes only in activity class names? Android components
+        // are package/activity; reject anything else.
+    }
+    if (component.rfind(prefix, 0) != 0 || component.size() <= prefix.size()) {
+        return false;
+    }
+    for (char c : component) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '/' || c == '_' || c == '$';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool call_method(const ProcessMem &mem, uint64_t rva, const std::vector<uint64_t> &args,
+                 uint32_t max_steps, EmuOutcome &out, std::string *err) {
+    uint64_t addr = 0;
+    const char *mode = nullptr;
+    if (!mem.resolve_rva(rva, addr, &mode)) {
+        if (err) {
+            *err = fmt("RVA 0x%llX tidak ditemukan di segmen executable",
+                       static_cast<unsigned long long>(rva));
+        }
+        return false;
+    }
+    EmuResult result = emulate(mem, addr, args, mem.exec_ranges, max_steps);
+    if (!result.ok) {
+        if (err) {
+            *err = fmt("0x%llX@0x%llX(%s): %s", static_cast<unsigned long long>(rva),
+                       static_cast<unsigned long long>(addr), mode ? mode : "?",
+                       result.error.str().c_str());
+        }
+        return false;
+    }
+    out = std::move(result.out);
+    return true;
+}
+
+bool resolve_static_fields(const ProcessMem &mem, StaticInfo &out, std::string &err) {
+    struct StaticGetter {
+        const char *label;
+        uint64_t rva;
+        uint64_t field_offset;
+        uint8_t size;
+    };
+    const StaticGetter getters[3] = {
+        {"get_GameServerMapID", RVA_GAMEFACADE_MAP_ID, OFF_STATIC_MAP_ID, 4},
+        {"GetLocalPlayerUserID", RVA_GAMEFACADE_LOCAL_UID, OFF_STATIC_LOCAL_UID, 8},
+        {"get_GameServerGameMode", RVA_GAMEFACADE_GAME_MODE, OFF_STATIC_GAME_MODE, 4},
+    };
+
+    std::map<uint64_t, std::set<std::string>> votes;
+    std::vector<std::string> notes;
+    for (const auto &getter : getters) {
+        uint64_t addr = 0;
+        const char *mode = nullptr;
+        if (!mem.resolve_rva(getter.rva, addr, &mode)) {
+            notes.push_back(fmt("%s: RVA 0x%llX di luar segmen executable", getter.label,
+                                static_cast<unsigned long long>(getter.rva)));
+            continue;
+        }
+        EmuResult result = emulate(mem, addr, {}, mem.exec_ranges, MAX_STATIC_METHOD_STEPS);
+        if (!result.ok) {
+            notes.push_back(fmt("%s@0x%llX(%s) emu gagal: %s", getter.label,
+                                static_cast<unsigned long long>(addr), mode ? mode : "?",
+                                result.error.str().c_str()));
+            continue;
+        }
+        const auto &emu = result.out;
+        std::vector<uint64_t> bases;
+        for (const auto &read : emu.reads) {
+            if (read.size != getter.size) {
+                continue;
+            }
+            if (read.addr < getter.field_offset) {
+                continue;
+            }
+            uint64_t base = read.addr - getter.field_offset;
+            if (!is_user_ptr(base) || (base & 7) != 0) {
+                continue;
+            }
+            votes[base].insert(getter.label);
+            bases.push_back(base);
+        }
+        std::string base_list;
+        for (size_t i = 0; i < bases.size(); ++i) {
+            if (i) base_list += ",";
+            base_list += fmt("0x%llX", static_cast<unsigned long long>(bases[i]));
+        }
+        notes.push_back(fmt("%s@0x%llX(%s) ok: steps=%u x0=0x%llX reads=%zu bases=[%s]",
+                            getter.label, static_cast<unsigned long long>(addr),
+                            mode ? mode : "?", emu.steps,
+                            static_cast<unsigned long long>(emu.x0), emu.reads.size(),
+                            base_list.c_str()));
+    }
+
+    std::vector<std::pair<uint64_t, std::vector<std::string>>> candidates;
+    for (const auto &entry : votes) {
+        candidates.emplace_back(entry.first, std::vector<std::string>(entry.second.begin(),
+                                                                       entry.second.end()));
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto &a, const auto &b) {
+                  if (a.second.size() != b.second.size()) {
+                      return a.second.size() > b.second.size();
+                  }
+                  return a.first < b.first;
+              });
+
+    for (const auto &candidate : candidates) {
+        if (candidate.second.size() < 2) {
+            continue;
+        }
+        uint64_t base = candidate.first;
+        uint32_t map_id = 0, game_mode = 0;
+        uint64_t local_user_id = 0, current_match_game = 0;
+        if (!mem.read_u32(base + OFF_STATIC_MAP_ID, map_id) ||
+            !mem.read_u32(base + OFF_STATIC_GAME_MODE, game_mode) ||
+            !mem.read_u64(base + OFF_STATIC_LOCAL_UID, local_user_id) ||
+            !mem.read_u64(base + OFF_STATIC_CURRENT_MATCH_GAME, current_match_game)) {
+            continue;
+        }
+        if (current_match_game != 0 && !is_user_ptr(current_match_game)) {
+            continue;
+        }
+        out = StaticInfo{};
+        out.block = base;
+        out.votes = candidate.second;
+        out.map_id = map_id;
+        out.game_mode = game_mode;
+        out.local_user_id = local_user_id;
+        out.current_match_game = current_match_game;
+        out.candidates = candidates;
+        out.notes = std::move(notes);
+        return true;
+    }
+
+    std::string cand_text;
+    for (const auto &candidate : candidates) {
+        if (!cand_text.empty()) cand_text += ", ";
+        cand_text += fmt("0x%llX:", static_cast<unsigned long long>(candidate.first));
+        for (size_t i = 0; i < candidate.second.size(); ++i) {
+            if (i) cand_text += "+";
+            cand_text += candidate.second[i];
+        }
+    }
+    std::string note_text;
+    for (size_t i = 0; i < notes.size(); ++i) {
+        if (i) note_text += " | ";
+        note_text += notes[i];
+    }
+    err = fmt("GameFacade_StaticFields tidak bisa divalidasi (butuh >=2 getter sepakat); "
+              "kandidat=[%s]; %s",
+              cand_text.c_str(), note_text.c_str());
+    return false;
+}
+
+bool player_is_plausible(const ProcessMem &mem, uint64_t player) {
+    if (!is_user_ptr(player) || (player & 7) != 0) {
+        return false;
+    }
+    uint64_t transform = 0;
+    if (!mem.read_u64(player + OFF_CACHED_TRANSFORM, transform)) {
+        return false;
+    }
+    return managed_to_native(mem, transform).has_value();
+}
+
+bool resolve_state(const ProcessMem &mem, const StaticInfo &info,
+                   std::optional<GameState> &out, std::string &err) {
+    out.reset();
+    uint64_t match_game = 0;
+    if (!mem.read_u64(info.block + OFF_STATIC_CURRENT_MATCH_GAME, match_game)) {
+        err = "gagal baca CurrentMatchGame";
+        return false;
+    }
+    if (match_game == 0) {
+        return true;
+    }
+    if (!is_user_ptr(match_game)) {
+        err = fmt("CurrentMatchGame tidak valid: 0x%llX",
+                  static_cast<unsigned long long>(match_game));
+        return false;
+    }
+    uint64_t match_ctx = 0;
+    if (!mem.read_u64(match_game + OFF_MATCH_GAME_MATCH, match_ctx)) {
+        return true;
+    }
+    if (match_ctx == 0) {
+        return true;
+    }
+    if (!is_user_ptr(match_ctx)) {
+        err = fmt("m_Match tidak valid: 0x%llX", static_cast<unsigned long long>(match_ctx));
+        return false;
+    }
+    uint64_t local_player = 0;
+    if (!mem.read_u64(match_ctx + OFF_MATCH_LOCAL_PLAYER, local_player)) {
+        return true;
+    }
+    if (local_player == 0) {
+        return true;
+    }
+    if (!player_is_plausible(mem, local_player)) {
+        err = fmt("local player belum valid: 0x%llX",
+                  static_cast<unsigned long long>(local_player));
+        return false;
+    }
+    GameState state;
+    state.static_fields = info.block;
+    state.map_id = info.map_id;
+    state.game_mode = info.game_mode;
+    state.local_user_id = info.local_user_id;
+    state.match_game = match_game;
+    state.match_ctx = match_ctx;
+    state.local_player = local_player;
+    out = state;
+    return true;
+}
+
+PlayerCandidates scan_players(const ProcessMem &mem, uint64_t match_ctx) {
+    PlayerCandidates out;
+    const std::pair<uint64_t, const char *> lists[3] = {
+        {OFF_MATCH_LIST_A, "list@0x158"},
+        {OFF_MATCH_LIST_B, "list@0x160"},
+        {OFF_MATCH_LIST_C, "list@0x580"},
+    };
+    for (const auto &entry : lists) {
+        uint64_t ptr = 0;
+        if (!mem.read_u64(match_ctx + entry.first, ptr)) {
+            out.notes.push_back(std::string(entry.second) + ": gagal baca pointer");
+        } else if (ptr == 0) {
+            out.notes.push_back(std::string(entry.second) + ": null");
+        } else {
+            collect_list(mem, ptr, entry.second, out.players, out.notes);
+        }
+    }
+    uint64_t hashset = 0;
+    if (!mem.read_u64(match_ctx + OFF_MATCH_HASHSET, hashset)) {
+        out.notes.push_back("hashset@0x668: gagal baca pointer");
+    } else if (hashset == 0) {
+        out.notes.push_back("hashset@0x668: null");
+    } else {
+        collect_hashset(mem, hashset, "hashset@0x668", out.players, out.notes);
+    }
+    uint64_t single = 0;
+    if (!mem.read_u64(match_ctx + OFF_MATCH_PLAYER, single)) {
+        out.notes.push_back("player@0x680: gagal baca pointer");
+    } else if (single == 0) {
+        out.notes.push_back("player@0x680: null");
+    } else {
+        size_t before = out.players.size();
+        push_unique_player(mem, out.players, single);
+        out.notes.push_back(fmt("player@0x680: ptr=0x%llX +%zu",
+                                static_cast<unsigned long long>(single),
+                                out.players.size() - before));
+    }
+    return out;
+}
+
+std::optional<int32_t> player_team(const ProcessMem &mem, uint64_t player, std::string *err) {
+    EmuOutcome out;
+    std::string local_err;
+    if (!call_method(mem, RVA_GET_TEAM_INDEX, {player}, MAX_PLAYER_METHOD_STEPS, out, &local_err)) {
+        if (err) *err = local_err;
+        return std::nullopt;
+    }
+    return static_cast<int32_t>(static_cast<uint32_t>(out.x0));
+}
+
+TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local) {
+    TeamJudge judge;
+    judge.local = local;
+    std::string err;
+    auto team = player_team(mem, local, &err);
+    if (team) {
+        judge.local_team = team;
+        return judge;
+    }
+    judge.local_team_error = err;
+    EmuOutcome out;
+    std::string err2;
+    if (call_method(mem, RVA_LOCAL_TEAM_INDEX, {}, MAX_PLAYER_METHOD_STEPS, out, &err2)) {
+        judge.local_team = static_cast<int32_t>(static_cast<uint32_t>(out.x0));
+        judge.local_team_error.clear();
+    } else {
+        judge.local_team_error = fmt("%s; local team index: %s", err.c_str(), err2.c_str());
+    }
+    return judge;
+}
+
+std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
+                                std::string *err) {
+    std::string enemy_err;
+    auto enemy_team = player_team(mem, enemy, &enemy_err);
+    if (judge.local_team && enemy_team) {
+        return *judge.local_team == *enemy_team;
+    }
+    EmuOutcome out;
+    std::string facade_err;
+    if (call_method(mem, RVA_IS_SAME_TEAM, {judge.local, enemy}, MAX_PLAYER_METHOD_STEPS, out,
+                    &facade_err)) {
+        return (out.x0 & 0xFF) != 0;
+    }
+    if (err) {
+        std::string parts;
+        if (!judge.local_team_error.empty()) {
+            parts += "local_team: " + judge.local_team_error;
+        }
+        if (!enemy_team) {
+            if (!parts.empty()) parts += "; ";
+            parts += "enemy_team: " + enemy_err;
+        }
+        if (!parts.empty()) parts += "; ";
+        parts += "IsSameTeam: " + facade_err;
+        *err = parts;
+    }
+    return std::nullopt;
+}
+
+VisibilityCheck player_visibility(const ProcessMem &mem, uint64_t player) {
+    VisibilityCheck check;
+    EmuOutcome out;
+    std::string err;
+    if (call_method(mem, RVA_IS_VISIBLE, {player}, MAX_PLAYER_METHOD_STEPS, out, &err)) {
+        check.method = (out.x0 & 0xFF) != 0;
+    }
+    check.arrays[0] = read_bitarray_bool(mem, player + OFF_VISIBLE_ARRAY_A);
+    check.arrays[1] = read_bitarray_bool(mem, player + OFF_VISIBLE_ARRAY_B);
+    check.arrays[2] = read_bitarray_bool(mem, player + OFF_VISIBLE_ARRAY_C);
+    if (check.method) {
+        check.source = "IsVisible";
+        check.visible = check.method;
+        return check;
+    }
+    const char *names[3] = {"BCPEOONICPE@0xB68", "PIFFEEMFDCA@0xB78", "EGILDDMCLFE@0x11D8"};
+    for (int i = 0; i < 3; ++i) {
+        if (check.arrays[i]) {
+            auto value = check.arrays[i]->eval();
+            if (value) {
+                check.source = names[i];
+                check.visible = value;
+                return check;
+            }
+        }
+    }
+    check.source = "unavailable";
+    return check;
+}
+
+LifeCheck player_life(const ProcessMem &mem, uint64_t player) {
+    LifeCheck life;
+    life.really_dead = emu_bool(mem, RVA_GET_IS_REALLY_DEAD, player, life.notes);
+    life.is_dead = emu_bool(mem, RVA_GET_IS_DEAD, player, life.notes);
+    life.cur_hp = emu_i32(mem, RVA_GET_CUR_HP, player, life.notes);
+    life.max_hp = emu_i32(mem, RVA_GET_MAX_HP, player, life.notes);
+    life.knock_down_from_pri =
+        emu_bool(mem, RVA_GET_IS_KNOCK_DOWN_FROM_PRI, player, life.notes);
+
+    uint8_t b = 0;
+    if (mem.read_u8(player + OFF_IS_FROZEN_KNOCK_DOWN, b)) {
+        life.frozen_knock_down = b != 0;
+    }
+    if (mem.read_u8(player + OFF_IS_KNOCKED_DOWN_BLEED, b)) {
+        life.knocked_down_bleed = b != 0;
+    }
+    if (mem.read_u8(player + OFF_IS_KNOCK_DOWN_BLEEDING_FROM_GS, b)) {
+        life.knock_down_bleeding_from_gs = b != 0;
+    }
+
+    bool any_life_signal = false;
+    bool definitely_not_alive = false;
+    if (life.really_dead) {
+        any_life_signal = true;
+        definitely_not_alive = definitely_not_alive || *life.really_dead;
+    }
+    if (life.is_dead) {
+        any_life_signal = true;
+        definitely_not_alive = definitely_not_alive || *life.is_dead;
+    }
+    if (life.cur_hp) {
+        any_life_signal = true;
+        definitely_not_alive = definitely_not_alive || *life.cur_hp <= 0;
+    }
+    life.knocked = life.knock_down_from_pri.value_or(false) ||
+                   life.frozen_knock_down.value_or(false) ||
+                   life.knocked_down_bleed.value_or(false) ||
+                   life.knock_down_bleeding_from_gs.value_or(false);
+    if (definitely_not_alive || life.knocked) {
+        life.alive = false;
+    } else if (any_life_signal) {
+        life.alive = true;
+    }
+    return life;
+}
+
+std::optional<std::pair<Vec3, const char *>> player_root_position(const ProcessMem &mem,
+                                                                  TransformReader &reader,
+                                                                  uint64_t player) {
+    const std::pair<const char *, uint64_t> getters[2] = {
+        {"RootTF", RVA_ROOT_TF},
+        {"get_RootTransform", RVA_GET_ROOT_TRANSFORM},
+    };
+    for (const auto &getter : getters) {
+        EmuOutcome out;
+        if (!call_method(mem, getter.second, {player}, MAX_PLAYER_METHOD_STEPS, out)) {
+            continue;
+        }
+        auto native = managed_to_native(mem, out.x0);
+        if (!native) {
+            continue;
+        }
+        auto pos = reader.world_position(mem, *native);
+        if (pos && pos->is_finite()) {
+            return std::make_pair(*pos, getter.first);
+        }
+    }
+    uint64_t managed = 0;
+    if (!mem.read_u64(player + OFF_CACHED_TRANSFORM, managed)) {
+        return std::nullopt;
+    }
+    auto native = managed_to_native(mem, managed);
+    if (!native) {
+        return std::nullopt;
+    }
+    auto pos = reader.world_position(mem, *native);
+    if (!pos || !pos->is_finite()) {
+        return std::nullopt;
+    }
+    return std::make_pair(*pos, "m_CachedTransform@0x58");
+}
+
+HeadCheck player_head_position(const ProcessMem &mem, TransformReader &reader, uint64_t player,
+                               const std::optional<Vec3> &root) {
+    HeadCheck check;
+    const std::pair<const char *, uint64_t> getters[2] = {
+        {"GetHeadTF", RVA_GET_HEAD_TF},
+        {"get_HeadBoneTransform", RVA_GET_HEAD_BONE_TRANSFORM},
+    };
+    for (const auto &getter : getters) {
+        auto managed = getter_managed_transform(mem, player, getter.first, getter.second,
+                                                check.notes);
+        if (!managed) {
+            continue;
+        }
+        auto native = managed_to_native(mem, *managed);
+        if (!native) {
+            check.notes.push_back(fmt("%s: managed Transform tanpa m_CachedPtr", getter.first));
+            continue;
+        }
+        auto pos = reader.world_position(mem, *native);
+        if (!pos) {
+            check.notes.push_back(fmt("%s: world position gagal (native 0x%llX)", getter.first,
+                                      static_cast<unsigned long long>(*native)));
+            continue;
+        }
+        if (!pos->is_finite()) {
+            continue;
+        }
+        if (root) {
+            float dist = pos->sub(*root).length();
+            if (dist > 5.0f) {
+                check.notes.push_back(fmt("%s: posisi terlalu jauh dari root (%.2f m)",
+                                          getter.first, dist));
+                continue;
+            }
+        }
+        check.world = *pos;
+        check.source = fmt("%s@0x%llX", getter.first,
+                           static_cast<unsigned long long>(getter.second));
+        check.managed_transform = *managed;
+        check.handle = HeadHandle{HeadHandle::Kind::Managed, *managed};
+        return check;
+    }
+
+    if (!root) {
+        check.notes.push_back("fallback ITransformNode: root tidak tersedia");
+        return check;
+    }
+
+    std::vector<std::pair<uint64_t, Vec3>> candidates;
+    for (uint64_t off : PLAYER_ITRANSFORM_NODE_OFFSETS) {
+        uint64_t wrapper = 0;
+        if (!mem.read_u64(player + off, wrapper) || !is_user_ptr(wrapper)) {
+            continue;
+        }
+        uint64_t managed_transform = 0;
+        if (!mem.read_u64(wrapper + 0x10, managed_transform)) {
+            continue;
+        }
+        auto native = managed_to_native(mem, managed_transform);
+        if (!native) {
+            continue;
+        }
+        auto pos = reader.world_position(mem, *native);
+        if (pos) {
+            candidates.emplace_back(off, *pos);
+        }
+    }
+    auto picked = pick_head_fallback(*root, candidates);
+    if (picked) {
+        check.world = picked->second;
+        check.source = fmt("ITransformNode@0x%llX",
+                           static_cast<unsigned long long>(picked->first));
+        check.handle = HeadHandle{HeadHandle::Kind::NodeField, picked->first};
+        return check;
+    }
+    check.notes.push_back(fmt("fallback ITransformNode: tidak ada kandidat kepala dari %zu "
+                              "transform",
+                              candidates.size()));
+    return check;
+}
+
+namespace {
+
+struct PartGetter {
+    const char *label;
+    uint64_t rva;
+};
+
+const std::vector<PartGetter> &getters_for_part(HitPart part) {
+    static const std::vector<std::vector<PartGetter>> table = {
+        // Head
+        {{"GetHeadTF", RVA_GET_HEAD_TF}, {"get_HeadBoneTransform", RVA_GET_HEAD_BONE_TRANSFORM}},
+        // Neck
+        {{"get_NeckBone", RVA_GET_NECK_BONE}},
+        // Chest
+        {{"get_SpineBoneTransform", RVA_GET_SPINE_BONE_TRANSFORM},
+         {"get_BipBoneTransform", RVA_GET_BIP_BONE_TRANSFORM},
+         {"get_BipTransform", RVA_GET_BIP_TRANSFORM}},
+        // Hips
+        {{"GetHipTF", RVA_GET_HIP_TF}, {"get_HipsBoneTransform", RVA_GET_HIPS_BONE_TRANSFORM}},
+        // LeftArm
+        {{"get_ArmBoneLeft", RVA_GET_ARM_BONE_LEFT}},
+        // LeftForeArm
+        {{"get_LeftForeArmTF", RVA_GET_LEFT_FOREARM_TF}},
+        // RightArm
+        {{"get_ArmBoneRight", RVA_GET_ARM_BONE_RIGHT}},
+        // RightForeArm
+        {{"get_RightForeArmTF", RVA_GET_RIGHT_FOREARM_TF}},
+        // LeftUpLeg
+        {{"get_LegBoneLeft", RVA_GET_LEG_BONE_LEFT}},
+        // LeftLeg
+        {{"GetLeftAnkleTF", RVA_GET_LEFT_ANKLE_TF}, {"get_LegBoneLeft", RVA_GET_LEG_BONE_LEFT}},
+        // RightUpLeg
+        {{"get_LegBoneRight", RVA_GET_LEG_BONE_RIGHT}},
+        // RightLeg
+        {{"GetRightAnkleTF", RVA_GET_RIGHT_ANKLE_TF}, {"get_LegBoneRight", RVA_GET_LEG_BONE_RIGHT}},
+        // LeftFoot
+        {{"get_FootBoneLeft", RVA_GET_FOOT_BONE_LEFT}, {"GetLeftToeTF", RVA_GET_LEFT_TOE_TF}},
+        // RightFoot
+        {{"get_FootBoneRight", RVA_GET_FOOT_BONE_RIGHT}, {"GetRightToeTF", RVA_GET_RIGHT_TOE_TF}},
+        // LeftHand
+        {{"get_HandBoneLeft", RVA_GET_HAND_BONE_LEFT}, {"get_LeftHandTF", RVA_GET_LEFT_HAND_TF}},
+        // RightHand
+        {{"get_HandBoneRight", RVA_GET_HAND_BONE_RIGHT}, {"get_RightHandTF", RVA_GET_RIGHT_HAND_TF}},
+        // LeftClav: diturunkan dari tengah Chest dan LeftArm.
+        {},
+        // RightClav: diturunkan dari tengah Chest dan RightArm.
+        {},
+        // WeakPoint: titik lemah = kepala.
+        {{"GetHeadTF", RVA_GET_HEAD_TF}, {"get_HeadBoneTransform", RVA_GET_HEAD_BONE_TRANSFORM}},
+    };
+    int index = static_cast<int>(part);
+    if (index < 0 || index >= static_cast<int>(table.size())) {
+        return table[0];
+    }
+    return table[index];
+}
+
+Vec3 lerp_vec(const Vec3 &a, const Vec3 &b, float t) {
+    return a.add(b.sub(a).scale(t));
+}
+
+} // namespace
+
+const char *hit_part_id(HitPart part) {
+    static const char *names[] = {
+        "head",          "neck",         "chest",        "hips",
+        "left_arm",      "left_forearm", "right_arm",    "right_forearm",
+        "left_upleg",    "left_leg",     "right_upleg",  "right_leg",
+        "left_foot",     "right_foot",   "left_hand",    "right_hand",
+        "left_clav",     "right_clav",   "weakpoint",
+    };
+    int index = static_cast<int>(part);
+    if (index < 0 || index >= HIT_PART_COUNT) {
+        index = 0;
+    }
+    return names[index];
+}
+
+const char *hit_part_label(HitPart part) {
+    static const char *labels[] = {
+        "Kepala",         "Leher",          "Dada",           "Pinggul",
+        "Lengan Kiri",    "Lengan Bawah Kiri", "Lengan Kanan", "Lengan Bawah Kanan",
+        "Paha Kiri",      "Betis Kiri",     "Paha Kanan",     "Betis Kanan",
+        "Kaki Kiri",      "Kaki Kanan",     "Tangan Kiri",    "Tangan Kanan",
+        "Selangka Kiri",  "Selangka Kanan", "Titik Lemah",
+    };
+    int index = static_cast<int>(part);
+    if (index < 0 || index >= HIT_PART_COUNT) {
+        index = 0;
+    }
+    return labels[index];
+}
+
+HitPart hit_part_at(int index) {
+    if (index < 0 || index >= HIT_PART_COUNT) {
+        return HitPart::Head;
+    }
+    return static_cast<HitPart>(index);
+}
+
+HitPartCheck player_hit_part_position(const ProcessMem &mem, TransformReader &reader,
+                                      uint64_t player, HitPart part,
+                                      const std::optional<Vec3> &root,
+                                      const std::optional<Vec3> &head, bool with_notes) {
+    HitPartCheck check;
+    if (static_cast<int>(part) < 0 || static_cast<int>(part) >= HIT_PART_COUNT) {
+        part = HitPart::Head;
+    }
+
+    auto plausible = [&](const Vec3 &pos) {
+        if (!pos.is_finite()) {
+            return false;
+        }
+        if (root && pos.sub(*root).length() > 4.5f) {
+            return false;
+        }
+        return true;
+    };
+
+    for (const auto &getter : getters_for_part(part)) {
+        EmuOutcome out;
+        std::string err;
+        if (!call_method(mem, getter.rva, {player}, MAX_PLAYER_METHOD_STEPS, out, &err)) {
+            if (with_notes) {
+                check.notes.push_back(fmt("%s: %s", getter.label, err.c_str()));
+            }
+            continue;
+        }
+        if (!is_user_ptr(out.x0) || (out.x0 & 7) != 0) {
+            if (with_notes) {
+                check.notes.push_back(fmt("%s: hasil 0x%llX bukan pointer", getter.label,
+                                          static_cast<unsigned long long>(out.x0)));
+            }
+            continue;
+        }
+        auto native = managed_to_native(mem, out.x0);
+        if (!native) {
+            if (with_notes) {
+                check.notes.push_back(fmt("%s: managed Transform tanpa m_CachedPtr", getter.label));
+            }
+            continue;
+        }
+        auto pos = reader.world_position(mem, *native);
+        if (!pos || !plausible(*pos)) {
+            if (with_notes) {
+                check.notes.push_back(fmt("%s: world position tidak valid (native 0x%llX)",
+                                          getter.label,
+                                          static_cast<unsigned long long>(*native)));
+            }
+            continue;
+        }
+        check.world = *pos;
+        check.handle = HeadHandle{HeadHandle::Kind::Managed, out.x0};
+        check.source = fmt("%s@0x%llX", getter.label,
+                           static_cast<unsigned long long>(getter.rva));
+        return check;
+    }
+
+    if (part == HitPart::LeftClav || part == HitPart::RightClav) {
+        const HitPart arm_part =
+            part == HitPart::LeftClav ? HitPart::LeftArm : HitPart::RightArm;
+        auto chest =
+            player_hit_part_position(mem, reader, player, HitPart::Chest, root, head, false);
+        auto arm = player_hit_part_position(mem, reader, player, arm_part, root, head, false);
+        if (chest.world && arm.world) {
+            check.world = lerp_vec(*chest.world, *arm.world, 0.5f);
+            check.source = "mid(Chest,Arm)";
+            return check;
+        }
+        if (with_notes) {
+            check.notes.push_back("Clav: Chest/arm tidak tersedia untuk fallback");
+        }
+        return check;
+    }
+
+    if (part == HitPart::Head || part == HitPart::WeakPoint) {
+        if (head && plausible(*head)) {
+            check.world = *head;
+            check.source = "head-fallback";
+        }
+        return check;
+    }
+
+    if (root && head && head->is_finite()) {
+        float t = -1.0f;
+        if (part == HitPart::Neck) {
+            t = 0.88f;
+        } else if (part == HitPart::Chest) {
+            t = 0.68f;
+        } else if (part == HitPart::Hips) {
+            t = 0.50f;
+        }
+        if (t >= 0.0f) {
+            check.world = lerp_vec(*root, *head, t);
+            check.source = "root/head-fallback";
+        }
+    }
+    if (!check.world && with_notes) {
+        check.notes.push_back(fmt("%s: tidak ada transform yang valid", hit_part_id(part)));
+    }
+    return check;
+}
+
+std::optional<Vec3> resolve_head_handle(const ProcessMem &mem, TransformReader &reader,
+                                        uint64_t player, const HeadHandle &handle) {
+    uint64_t managed = 0;
+    if (handle.kind == HeadHandle::Kind::Managed) {
+        managed = handle.value;
+    } else {
+        uint64_t wrapper = 0;
+        if (!is_user_ptr(player) || player > UINT64_MAX - handle.value ||
+            !mem.read_u64(player + handle.value, wrapper) || !is_user_ptr(wrapper)) {
+            return std::nullopt;
+        }
+        if (!mem.read_u64(wrapper + 0x10, managed)) {
+            return std::nullopt;
+        }
+    }
+    auto native = managed_to_native(mem, managed);
+    if (!native) {
+        return std::nullopt;
+    }
+    auto pos = reader.world_position(mem, *native);
+    if (!pos || !pos->is_finite()) {
+        return std::nullopt;
+    }
+    return pos;
+}
+
+std::optional<Quat> current_aim(const ProcessMem &mem, uint64_t local) {
+    uint8_t raw[16];
+    if (!mem.read(local + OFF_CURRENT_AIM_ROTATION, raw, sizeof(raw))) {
+        return std::nullopt;
+    }
+    float f[4];
+    std::memcpy(f, raw, sizeof(f));
+    Quat q{f[0], f[1], f[2], f[3]};
+    if (!q.is_finite()) {
+        return std::nullopt;
+    }
+    float len = q.length();
+    if (len < 0.5f || len > 1.5f) {
+        return std::nullopt;
+    }
+    return q.normalized();
+}
+
+bool write_aim(ProcessMem &mem, uint64_t local, const Quat &rotation) {
+    auto normalized = rotation.normalized();
+    if (!normalized) {
+        return false;
+    }
+    float f[4] = {normalized->x, normalized->y, normalized->z, normalized->w};
+    return mem.write(local + OFF_CURRENT_AIM_ROTATION, f, sizeof(f));
+}
+
+AimOrigin aim_origin(const ProcessMem &mem, TransformReader &reader, uint64_t local,
+                     const std::optional<Vec3> &root) {
+    AimOrigin origin;
+    uint64_t managed = 0;
+    if (mem.read_u64(local + OFF_MAIN_CAMERA_TRANSFORM, managed)) {
+        auto native = managed_to_native(mem, managed);
+        if (native) {
+            origin.camera = reader.world_position(mem, *native);
+        }
+    }
+    if (origin.camera && origin.camera->is_finite()) {
+        if (!root || origin.camera->sub(*root).length() <= 6.0f) {
+            origin.pos = origin.camera;
+            origin.source = "MainCameraTransform@0x460";
+            return origin;
+        }
+    }
+    if (root) {
+        origin.pos = root->add({0.0f, 1.45f, 0.0f});
+        origin.source = "root+1.45";
+        return origin;
+    }
+    if (origin.camera && origin.camera->is_finite()) {
+        origin.pos = origin.camera;
+        origin.source = "MainCameraTransform(jauh)";
+        return origin;
+    }
+    origin.source = "unavailable";
+    return origin;
+}
+
+std::optional<std::string> read_il2cpp_string(const Memory &mem, uint64_t managed) {
+    if (!is_user_ptr(managed) || (managed & 3) != 0) {
+        return std::nullopt;
+    }
+    uint8_t len_bytes[4];
+    if (!mem.read(managed + 0x10, len_bytes, 4)) {
+        return std::nullopt;
+    }
+    int32_t length = static_cast<int32_t>(
+        static_cast<uint32_t>(len_bytes[0]) | (static_cast<uint32_t>(len_bytes[1]) << 8) |
+        (static_cast<uint32_t>(len_bytes[2]) << 16) | (static_cast<uint32_t>(len_bytes[3]) << 24));
+    if (length <= 0 || length > 96) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(length) * 2);
+    if (!mem.read(managed + 0x14, raw.data(), raw.size())) {
+        return std::nullopt;
+    }
+    std::string out;
+    out.reserve(static_cast<size_t>(length) * 2);
+    auto unit_at = [&](size_t i) -> uint32_t {
+        return static_cast<uint32_t>(raw[i * 2]) | (static_cast<uint32_t>(raw[i * 2 + 1]) << 8);
+    };
+    auto append_utf8 = [&](uint32_t cp) {
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    };
+    for (size_t i = 0; i < static_cast<size_t>(length); ++i) {
+        uint32_t c = unit_at(i);
+        uint32_t cp = c;
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 >= static_cast<size_t>(length)) {
+                return std::nullopt;
+            }
+            uint32_t low = unit_at(i + 1);
+            if (low < 0xDC00 || low > 0xDFFF) {
+                return std::nullopt;
+            }
+            cp = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+            ++i;
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            return std::nullopt;
+        }
+        if (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp < 0xA0)) {
+            return std::nullopt;
+        }
+        append_utf8(cp);
+        if (out.size() > 256) {
+            return std::nullopt;
+        }
+    }
+    std::string trimmed = trim_ascii(out);
+    if (trimmed.empty()) {
+        return std::nullopt;
+    }
+    return trimmed;
+}
+
+std::string read_player_name(const ProcessMem &mem, uint64_t player, std::string *source) {
+    uint64_t managed = 0;
+    if (mem.read_u64(player + OFF_ORIGINAL_NICKNAME, managed)) {
+        if (auto name = read_il2cpp_string(mem, managed)) {
+            if (source) *source = "OriginalNickName@0x510";
+            return *name;
+        }
+    }
+    EmuOutcome out;
+    if (call_method(mem, RVA_GET_NICKNAME, {player}, MAX_PLAYER_METHOD_STEPS, out)) {
+        if (auto name = read_il2cpp_string(mem, out.x0)) {
+            if (source) *source = "get_NickName@0x7219684";
+            return *name;
+        }
+    }
+    if (source) *source = "unavailable";
+    return {};
+}
+
+std::string read_player_weapon(const ProcessMem &mem, uint64_t player, std::string *source) {
+    uint64_t weapon = 0;
+    std::string weapon_source;
+    EmuOutcome out;
+    if (call_method(mem, RVA_GET_ACTIVE_WEAPON, {player}, MAX_PLAYER_METHOD_STEPS, out) &&
+        is_user_ptr(out.x0) && (out.x0 & 7) == 0) {
+        weapon = out.x0;
+        weapon_source = "GetActiveWeapon";
+    }
+    if (!weapon &&
+        call_method(mem, RVA_GET_WEAPON_ON_HAND, {player}, MAX_PLAYER_METHOD_STEPS, out) &&
+        is_user_ptr(out.x0) && (out.x0 & 7) == 0) {
+        weapon = out.x0;
+        weapon_source = "GetWeaponOnHand";
+    }
+    if (!weapon) {
+        uint64_t holder = 0;
+        if (mem.read_u64(player + OFF_ACTIVE_UI_SIGHTING_WEAPON, holder) &&
+            is_user_ptr(holder) && (holder & 7) == 0) {
+            weapon = holder;
+            weapon_source = "ActiveUISightingWeapon@0x678";
+        }
+    }
+    if (!weapon) {
+        if (source) *source = "weapon:unavailable";
+        return {};
+    }
+
+    if (call_method(mem, RVA_GET_RESOLVED_WEAPON_NAME, {weapon}, MAX_WEAPON_NAME_STEPS, out)) {
+        if (auto name = read_il2cpp_string(mem, out.x0)) {
+            if (source) *source = weapon_source + "/GetResolvedWeaponName";
+            return *name;
+        }
+    }
+    for (uint64_t off : WEAPON_STRING_FIELDS) {
+        uint64_t managed = 0;
+        if (!mem.read_u64(weapon + off, managed)) {
+            continue;
+        }
+        if (auto name = read_il2cpp_string(mem, managed)) {
+            if (source) {
+                *source = weapon_source + fmt("/field@0x%llX",
+                                              static_cast<unsigned long long>(off));
+            }
+            return *name;
+        }
+    }
+    if (source) *source = weapon_source + "/name-unavailable";
+    return {};
+}
+
+CameraMatrix resolve_camera(const ProcessMem &mem, const TransformReader &reader,
+                            uint64_t match_game, std::string *note) {
+    CameraMatrix result;
+    uint64_t manager = 0;
+    if (!mem.read_u64(match_game + OFF_MATCH_GAME_CAMERA_MANAGER, manager) ||
+        !is_user_ptr(manager) || (manager & 7) != 0) {
+        if (note) {
+            *note = fmt("m_CameraControllerManager invalid (0x%llX)",
+                        static_cast<unsigned long long>(manager));
+        }
+        return result;
+    }
+
+    std::vector<std::pair<std::string, uint64_t>> candidates;
+    EmuOutcome out;
+    std::string emu_err;
+    if (call_method(mem, RVA_GET_GAME_CAMERA, {manager}, MAX_PLAYER_METHOD_STEPS, out)) {
+        candidates.emplace_back("get_GameCamera", out.x0);
+    }
+    uint64_t field_a = 0, field_b = 0;
+    if (mem.read_u64(manager + OFF_CAMERA_FIELD_A, field_a)) {
+        candidates.emplace_back("field@0x20", field_a);
+    }
+    if (mem.read_u64(manager + OFF_CAMERA_FIELD_B, field_b)) {
+        candidates.emplace_back("field@0x28", field_b);
+    }
+
+    std::vector<uint64_t> tried;
+    std::string reasons;
+    for (const auto &candidate : candidates) {
+        uint64_t managed = candidate.second;
+        if (managed == 0) {
+            continue;
+        }
+        if (std::find(tried.begin(), tried.end(), managed) != tried.end()) {
+            continue;
+        }
+        tried.push_back(managed);
+        uint64_t field_offset = 0;
+        if (candidate.first == "field@0x20") field_offset = OFF_CAMERA_FIELD_A;
+        if (candidate.first == "field@0x28") field_offset = OFF_CAMERA_FIELD_B;
+        std::string why;
+        if (try_managed_camera(mem, reader, managed, candidate.first, field_offset, result,
+                               why)) {
+            if (note) *note = result.source;
+            return result;
+        }
+        if (!reasons.empty()) reasons += " | ";
+        reasons += why;
+    }
+    if (note) {
+        if (reasons.empty()) {
+            reasons = emu_err.empty() ? "tidak ada kandidat camera" : emu_err;
+        }
+        *note = "camera tidak valid: " + reasons;
+    }
+    return result;
+}
+
+EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const GameState &state,
+                          TransformReader &reader, bool verbose, const LogSink &log) {
+    EspCollection col;
+    col.in_match = true;
+    auto vlog = [&](const std::string &line) {
+        if (verbose && log) {
+            log(line);
+        }
+    };
+
+    auto local_root = player_root_position(mem, reader, state.local_player);
+    if (local_root) {
+        col.local_root = local_root->first;
+        vlog(fmt("[local] root=(%.2f,%.2f,%.2f) via %s", local_root->first.x, local_root->first.y,
+                 local_root->first.z, local_root->second));
+    } else {
+        vlog("[local] root tidak terbaca");
+    }
+    col.origin = aim_origin(mem, reader, state.local_player, col.local_root);
+    if (col.origin.pos) {
+        vlog(fmt("[local] origin=(%.2f,%.2f,%.2f) via %s", col.origin.pos->x, col.origin.pos->y,
+                 col.origin.pos->z, col.origin.source.c_str()));
+    } else {
+        vlog("[local] origin tidak tersedia");
+    }
+    vlog(fmt("[local] transform layout=%s", reader.layout_name()));
+
+    TeamJudge judge = make_team_judge(mem, state.local_player);
+    if (judge.local_team) {
+        vlog(fmt("[team] local_team=%d", *judge.local_team));
+    } else {
+        vlog(fmt("[team] local_team tidak terbaca: %s", judge.local_team_error.c_str()));
+    }
+
+    PlayerCandidates scan = scan_players(mem, state.match_ctx);
+    for (const auto &note : scan.notes) {
+        vlog("[scan] " + note);
+    }
+    std::string player_list;
+    for (size_t i = 0; i < scan.players.size(); ++i) {
+        if (i) player_list += ", ";
+        player_list += fmt("0x%llX", static_cast<unsigned long long>(scan.players[i]));
+    }
+    vlog(fmt("[scan] total=%zu players=[%s]", scan.players.size(), player_list.c_str()));
+
+    for (uint64_t player : scan.players) {
+        if (player == state.local_player) {
+            vlog(fmt("[player] 0x%llX local=1 skip", static_cast<unsigned long long>(player)));
+            continue;
+        }
+        col.candidates++;
+        if (!player_is_plausible(mem, player)) {
+            col.team_unknown++;
+            vlog(fmt("[player] 0x%llX implausible", static_cast<unsigned long long>(player)));
+            continue;
+        }
+        std::string team_err;
+        auto same_opt = is_teammate(mem, judge, player, &team_err);
+        if (!same_opt) {
+            col.team_unknown++;
+            vlog(fmt("[player] 0x%llX team? (%s) -> skip", static_cast<unsigned long long>(player),
+                     team_err.c_str()));
+            continue;
+        }
+        if (*same_opt) {
+            col.teammates++;
+            vlog(fmt("[player] 0x%llX same_team=1 -> skip",
+                     static_cast<unsigned long long>(player)));
+            continue;
+        }
+
+        LifeCheck life = player_life(mem, player);
+        bool dead_getter = life.really_dead.value_or(false) || life.is_dead.value_or(false);
+        bool knocked = life.knocked;
+        int32_t hp = 0;
+        if (dead_getter) {
+            col.dead_or_knocked++;
+            vlog(fmt("[player] 0x%llX dead (really_dead=%d is_dead=%d hp=%d) -> skip",
+                     static_cast<unsigned long long>(player),
+                     life.really_dead.value_or(false) ? 1 : 0,
+                     life.is_dead.value_or(false) ? 1 : 0, life.cur_hp.value_or(-1)));
+            continue;
+        }
+        if (knocked) {
+            hp = std::max<int32_t>(0, life.cur_hp.value_or(0));
+        } else if (!life.cur_hp) {
+            col.life_unknown++;
+            vlog(fmt("[player] 0x%llX life? (CurHP tidak terbaca) -> skip",
+                     static_cast<unsigned long long>(player)));
+            continue;
+        } else if (*life.cur_hp <= 0) {
+            col.dead_or_knocked++;
+            vlog(fmt("[player] 0x%llX dead (hp=%d) -> skip",
+                     static_cast<unsigned long long>(player), *life.cur_hp));
+            continue;
+        } else {
+            hp = *life.cur_hp;
+        }
+        int32_t max_hp = (life.max_hp && *life.max_hp > 0) ? *life.max_hp : std::max<int32_t>(100, hp);
+        if (max_hp < hp) {
+            max_hp = hp;
+        }
+
+        VisibilityCheck vis = player_visibility(mem, player);
+        bool visible = vis.visible.value_or(false);
+        if (!vis.visible) {
+            col.visibility_unknown++;
+        } else if (!*vis.visible) {
+            col.invisible++;
+        }
+
+        std::string name_source;
+        std::string weapon_source;
+        std::string name = read_player_name(mem, player, &name_source);
+        std::string weapon = read_player_weapon(mem, player, &weapon_source);
+
+        auto root = player_root_position(mem, reader, player);
+        if (!root) {
+            col.head_failed++;
+            vlog(fmt("[player] 0x%llX root gagal -> skip",
+                     static_cast<unsigned long long>(player)));
+            continue;
+        }
+        HeadCheck head = player_head_position(mem, reader, player, root->first);
+        if (!head.world) {
+            col.head_failed++;
+            vlog(fmt("[player] 0x%llX head gagal (%s) -> skip",
+                     static_cast<unsigned long long>(player), head.source.c_str()));
+            continue;
+        }
+        float distance = -1.0f;
+        if (col.origin.pos) {
+            float d = head.world->sub(*col.origin.pos).length();
+            if (std::isfinite(d)) {
+                distance = d;
+            }
+        }
+
+        EspEntity entity;
+        entity.player = player;
+        entity.name = std::move(name);
+        entity.weapon = std::move(weapon);
+        entity.head = *head.world;
+        entity.root = root->first;
+        entity.hp = hp;
+        entity.max_hp = max_hp;
+        entity.knocked = knocked;
+        entity.visible = visible;
+        entity.distance = distance;
+        entity.head_handle = head.handle;
+        col.entities.push_back(entity);
+
+        vlog(fmt("[player] 0x%llX enemy=1 team_ok=1 hp=%d/%d knocked=%d vis=%d(%s) "
+                 "name=\"%s\"(%s) weapon=\"%s\"(%s) root=(%.2f,%.2f,%.2f via %s) "
+                 "head=(%.2f,%.2f,%.2f via %s) dist=%.2f",
+                 static_cast<unsigned long long>(player), entity.hp, entity.max_hp,
+                 knocked ? 1 : 0, visible ? 1 : 0, vis.source.c_str(),
+                 entity.name.c_str(), name_source.c_str(), entity.weapon.c_str(),
+                 weapon_source.c_str(), entity.root.x, entity.root.y, entity.root.z,
+                 root->second, entity.head.x, entity.head.y, entity.head.z, head.source.c_str(),
+                 distance));
+    }
+
+    std::string camera_note;
+    col.camera = resolve_camera(mem, reader, state.match_game, &camera_note);
+    if (col.camera.valid) {
+        vlog(fmt("[camera] valid managed=0x%llX native=0x%llX source=%s",
+                 static_cast<unsigned long long>(col.camera.managed_camera),
+                 static_cast<unsigned long long>(col.camera.native_camera),
+                 col.camera.source.c_str()));
+    } else {
+        vlog("[camera] " + camera_note);
+    }
+    vlog(fmt("[collect] candidates=%zu enemies=%zu tim=%zu dead=%zu life?=%zu vis?=%zu "
+             "invisible=%zu team?=%zu head?=%zu layout=%s",
+             col.candidates, col.entities.size(), col.teammates, col.dead_or_knocked,
+             col.life_unknown, col.visibility_unknown, col.invisible, col.team_unknown,
+             col.head_failed, reader.layout_name()));
+    (void)info;
+    return col;
+}
+
+bool parse_launcher_component(const std::string &stdout_text, std::string &component) {
+    const std::string prefix = std::string(GAME_PACKAGE) + "/";
+    std::string found;
+    size_t pos = 0;
+    while (pos <= stdout_text.size()) {
+        size_t nl = stdout_text.find('\n', pos);
+        std::string line = stdout_text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        line = trim_ascii(line);
+        if (line.rfind(prefix, 0) == 0) {
+            found = line;
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    if (!found.empty() && valid_component(found)) {
+        component = found;
+        return true;
+    }
+    return false;
+}
+
+bool launch_game(std::string &how, std::string &err) {
+    CommandResult resolved = run_command(
+        {"/system/bin/cmd", "package", "resolve-activity", "--brief", "-a",
+         "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", GAME_PACKAGE},
+        true, false);
+    if (resolved.ok) {
+        std::string component;
+        if (parse_launcher_component(resolved.output, component)) {
+            CommandResult started =
+                run_command({"/system/bin/am", "start", "-n", component.c_str()}, false, false);
+            if (started.ok) {
+                how = "am start -n " + component;
+                return true;
+            }
+        }
+    }
+    CommandResult monkey =
+        run_command({"/system/bin/monkey", "-p", GAME_PACKAGE, "-c",
+                     "android.intent.category.LAUNCHER", "1"},
+                    false, false);
+    if (monkey.ok) {
+        how = "monkey";
+        return true;
+    }
+    err = "gagal meluncurkan game lewat am start maupun monkey";
+    return false;
+}
+
+bool clear_game_data(std::string &output, std::string &err) {
+    CommandResult result =
+        run_command({"/system/bin/pm", "clear", GAME_PACKAGE}, true, true);
+    output = trim_ascii(result.output);
+    if (result.ok && result.output.find("Success") != std::string::npos) {
+        return true;
+    }
+    err = "pm clear gagal";
+    if (!output.empty()) {
+        err += ": " + output;
+    } else {
+        err += fmt(" (status=%d)", result.status);
+    }
+    return false;
+}
+
+} // namespace esp

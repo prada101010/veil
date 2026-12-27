@@ -1,0 +1,9 @@
+build/
+dist/
+*.o
+*.so
+*.a
+AGENT.md
+com.dts.freefireth_*.cs
+/veil
+/veil-arm64
