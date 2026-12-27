@@ -342,37 +342,8 @@ private:
         return true;
     }
 
-    bool exec_ldr_imm(uint64_t at_pc, uint32_t insn, bool unscaled) {
-        uint32_t size = (insn >> 30) & 3;
-        bool is_vec = ((insn >> 26) & 1) != 0;
-        uint32_t opc = (insn >> 22) & 3;
-        size_t rn = (insn >> 5) & 31;
-        size_t rt = insn & 31;
-        uint64_t base = get_base(rn);
-
-        uint8_t elem_size = 0;
-        if (is_vec) {
-            if (opc == 1 && size <= 3) {
-                elem_size = static_cast<uint8_t>(1u << size);
-            } else if (opc == 3 && size == 0) {
-                elem_size = 16;
-            } else {
-                fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
-                return false;
-            }
-        } else {
-            elem_size = static_cast<uint8_t>(1u << size);
-        }
-
-        uint64_t addr = 0;
-        if (unscaled) {
-            uint64_t imm9 = sign_extend((insn >> 12) & 0x1FF, 9);
-            addr = base + imm9;
-        } else {
-            uint64_t imm12 = (insn >> 10) & 0xFFF;
-            addr = base + imm12 * elem_size;
-        }
-
+    bool finish_ldr(uint64_t at_pc, uint32_t insn, uint64_t addr, uint32_t size,
+                    uint32_t opc, bool is_vec, uint8_t elem_size, size_t rt) {
         if (!is_vec && opc == 0) {
             return write_stack(at_pc, insn, addr, elem_size, getx(rt, elem_size * 8));
         }
@@ -413,6 +384,68 @@ private:
             setx(rt, sign_extend(raw, bits), 32);
         }
         return true;
+    }
+
+    bool exec_ldr_imm(uint64_t at_pc, uint32_t insn, bool unscaled) {
+        uint32_t size = (insn >> 30) & 3;
+        bool is_vec = ((insn >> 26) & 1) != 0;
+        uint32_t opc = (insn >> 22) & 3;
+        size_t rn = (insn >> 5) & 31;
+        size_t rt = insn & 31;
+        uint64_t base = get_base(rn);
+
+        uint8_t elem_size = 0;
+        if (is_vec) {
+            if (opc == 1 && size <= 3) {
+                elem_size = static_cast<uint8_t>(1u << size);
+            } else if (opc == 3 && size == 0) {
+                elem_size = 16;
+            } else {
+                fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
+                return false;
+            }
+        } else {
+            elem_size = static_cast<uint8_t>(1u << size);
+        }
+
+        uint64_t addr = 0;
+        if (unscaled) {
+            uint64_t imm9 = sign_extend((insn >> 12) & 0x1FF, 9);
+            addr = base + imm9;
+        } else {
+            uint64_t imm12 = (insn >> 10) & 0xFFF;
+            addr = base + imm12 * elem_size;
+        }
+        return finish_ldr(at_pc, insn, addr, size, opc, is_vec, elem_size, rt);
+    }
+
+    bool exec_ldr_reg(uint64_t at_pc, uint32_t insn) {
+        uint32_t size = (insn >> 30) & 3;
+        if (((insn >> 26) & 1) != 0) {
+            fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
+            return false;
+        }
+        uint32_t opc = (insn >> 22) & 3;
+        size_t rn = (insn >> 5) & 31;
+        size_t rm = (insn >> 16) & 31;
+        size_t rt = insn & 31;
+        uint32_t option = (insn >> 13) & 7;
+        bool scaled = ((insn >> 12) & 1) != 0;
+        uint64_t index = getx(rm, 64);
+        switch (option) {
+            case 0: index &= 0xFF; break;
+            case 1: index &= 0xFFFF; break;
+            case 2: index &= 0xFFFFFFFFu; break;
+            case 3: break;
+            case 4: index = sign_extend(index & 0xFF, 8); break;
+            case 5: index = sign_extend(index & 0xFFFF, 16); break;
+            case 6: index = sign_extend(index & 0xFFFFFFFFu, 32); break;
+            case 7: break;
+        }
+        if (scaled) index <<= size;
+        uint64_t addr = get_base(rn) + index;
+        uint8_t elem_size = static_cast<uint8_t>(1u << size);
+        return finish_ldr(at_pc, insn, addr, size, opc, false, elem_size, rt);
     }
 
     bool exec_pair(uint64_t at_pc, uint32_t insn) {
@@ -843,6 +876,9 @@ private:
         }
         if ((insn & 0x3B200000u) == 0x38000000u) {
             return exec_ldr_imm(at_pc, insn, true);
+        }
+        if ((insn & 0x3F200C00u) == 0x38200800u) {
+            return exec_ldr_reg(at_pc, insn);
         }
 
         // LDR literal

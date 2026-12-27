@@ -164,6 +164,31 @@ void test_emulator() {
     result = emulate(mem, 0x10A0, {}, exec, 64);
     CHECK(result.ok);
 
+    // LDRB W11, [X9, X8] from the helper log uses a register offset.
+    mem.put_u64(0x3020, 0x77665544332211AAULL);
+    mem.put_insn(0x10B0, 0x3868692Bu); // ldrb w11, [x9, x8, lsl #0]
+    mem.put_insn(0x10B4, 0xD65F03C0u);
+    regs.assign(20, 0);
+    regs[9] = 0x3020;
+    regs[8] = 0x7;
+    result = emulate(mem, 0x10B0, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.reads.size() == 1);
+    CHECK(result.out.reads[0].value == 0x77);
+    CHECK(result.out.reads[0].addr == 0x3027);
+
+    // Scaled register offset: LDR W0, [X1, X2, LSL #2].
+    mem.put_u64(0x3040, 0x8877665544332211ULL);
+    mem.put_insn(0x10C0, 0xB8627820u); // ldr w0, [x1, x2, lsl #2]
+    mem.put_insn(0x10C4, 0xD65F03C0u);
+    regs.assign(20, 0);
+    regs[1] = 0x3040;
+    regs[2] = 1;
+    result = emulate(mem, 0x10C0, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x88776655ULL);
+    CHECK(result.out.reads[0].addr == 0x3044);
+
     // Step limit.
     mem.put_insn(0x1030, 0x14000000u); // b 0x1030
     result = emulate(mem, 0x1030, {}, exec, 8);
