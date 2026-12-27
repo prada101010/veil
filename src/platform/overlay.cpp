@@ -462,12 +462,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
     }
     release_aim();
 }
-float ui_scale_for(const DisplayInfo &display) {
-    int min_dim = std::min(display.width, display.height);
-    return std::clamp(static_cast<float>(min_dim) / 600.0f, 1.0f, 2.4f);
-}
-
-void apply_theme(const DisplayInfo &display) {
+void apply_theme() {
     ImGui::StyleColorsDark();
     ImGuiStyle &style = ImGui::GetStyle();
     style.WindowRounding = 8.0f;
@@ -485,7 +480,7 @@ void apply_theme(const DisplayInfo &display) {
     style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.45f, 0.18f, 0.20f, 1.00f);
     style.Colors[ImGuiCol_ButtonActive] = ImVec4(0.55f, 0.20f, 0.22f, 1.00f);
     style.Colors[ImGuiCol_Border] = ImVec4(0.35f, 0.40f, 0.50f, 0.75f);
-    style.ScaleAllSizes(ui_scale_for(display));
+    style.ScaleAllSizes(1.0f);
 }
 
 void draw_text_shadow(ImDrawList *draw, float x, float y, ImU32 color, const char *text) {
@@ -505,9 +500,15 @@ bool menu_checkbox(const char *label, std::atomic<bool> &value) {
 void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
     const float pos = 12.0f * font_scale;
     ImGui::SetNextWindowPos(ImVec2(pos, pos), ImGuiCond_FirstUseEver);
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoCollapse |
-                                   ImGuiWindowFlags_NoSavedSettings;
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const float max_width = std::max(280.0f, display.x - 24.0f);
+    const float max_height = std::max(240.0f, display.y - 24.0f);
+    ImGui::SetNextWindowSize(
+        ImVec2(std::min(400.0f, max_width), std::min(500.0f, max_height)),
+        ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(280.0f, 220.0f),
+                                        ImVec2(max_width, max_height));
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoSavedSettings;
     if (!ImGui::Begin("veil", nullptr, flags)) {
         ImGui::End();
         return;
@@ -518,68 +519,76 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
     ImGui::PopTextWrapPos();
     ImGui::Separator();
 
-    menu_checkbox("ESP aktif", options.esp_enabled);
-    menu_checkbox("Kotak", options.show_box);
-    menu_checkbox("Nama", options.show_name);
-    menu_checkbox("Health bar", options.show_health);
-    menu_checkbox("Jarak", options.show_distance);
-    menu_checkbox("Senjata", options.show_weapon);
-    menu_checkbox("Alert musuh dekat", options.show_alert);
-    ImGui::Separator();
-    menu_checkbox("Hanya terlihat", options.visible_only);
-    menu_checkbox("Abaikan knockdown", options.ignore_knockdown);
-    ImGui::TextDisabled("Team check: selalu aktif");
-
-    ImGui::Separator();
-    const bool silent = options.silent_aim.load();
-    menu_checkbox("Silent aim", options.silent_aim);
-    ImGui::BeginDisabled(!silent);
-    float fov = options.aim_fov.load();
-    if (ImGui::SliderFloat("FOV", &fov, 1.0f, 180.0f, "%.0f deg")) {
-        options.aim_fov.store(std::clamp(fov, 1.0f, 180.0f));
-    }
-    int part_index = std::clamp(options.aim_part.load(), 0, HIT_PART_COUNT - 1);
-    if (ImGui::BeginCombo("Hit part", hit_part_label(hit_part_at(part_index)))) {
-        for (int i = 0; i < HIT_PART_COUNT; ++i) {
-            const HitPart part = hit_part_at(i);
-            const bool selected = i == part_index;
-            if (ImGui::Selectable(hit_part_label(part), selected)) {
-                options.aim_part.store(i);
+    if (ImGui::BeginTabBar("veil_tabs")) {
+        if (ImGui::BeginTabItem("ESP")) {
+            menu_checkbox("ESP aktif", options.esp_enabled);
+            menu_checkbox("Kotak", options.show_box);
+            menu_checkbox("Nama", options.show_name);
+            menu_checkbox("Health bar", options.show_health);
+            menu_checkbox("Jarak", options.show_distance);
+            menu_checkbox("Senjata", options.show_weapon);
+            menu_checkbox("Alert musuh dekat", options.show_alert);
+            ImGui::Separator();
+            menu_checkbox("Hanya terlihat", options.visible_only);
+            menu_checkbox("Abaikan knockdown", options.ignore_knockdown);
+            ImGui::TextDisabled("Team check ESP: selalu aktif");
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Aim")) {
+            const bool silent = options.silent_aim.load();
+            menu_checkbox("Silent aim", options.silent_aim);
+            ImGui::BeginDisabled(!silent);
+            float fov = options.aim_fov.load();
+            if (ImGui::SliderFloat("FOV", &fov, 1.0f, 180.0f, "%.0f deg")) {
+                options.aim_fov.store(std::clamp(fov, 1.0f, 180.0f));
             }
-            if (selected) {
-                ImGui::SetItemDefaultFocus();
+            int part_index = std::clamp(options.aim_part.load(), 0, HIT_PART_COUNT - 1);
+            if (ImGui::BeginCombo("Hit part", hit_part_label(hit_part_at(part_index)))) {
+                for (int i = 0; i < HIT_PART_COUNT; ++i) {
+                    const HitPart part = hit_part_at(i);
+                    const bool selected = i == part_index;
+                    if (ImGui::Selectable(hit_part_label(part), selected)) {
+                        options.aim_part.store(i);
+                    }
+                    if (selected) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
             }
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("Team check, visible, ignore knock: aktif");
+            ImGui::TextDisabled("Aim aktif hanya selama match");
+            ImGui::EndTabItem();
         }
-        ImGui::EndCombo();
-    }
-    ImGui::EndDisabled();
-    ImGui::TextDisabled("Filter silent aim: team check, visible, ignore knock");
-    ImGui::TextDisabled("Aktif hanya selama match berjalan");
-
-    ImGui::Separator();
-    if (ImGui::Button("Reset guest...", ImVec2(-FLT_MIN, 0.0f))) {
-        ImGui::OpenPopup("Reset guest?");
-    }
-    if (ImGui::BeginPopupModal("Reset guest?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 16.0f);
-        ImGui::TextUnformatted(
-            "Hapus seluruh data lokal game lalu jalankan ulang sebagai guest?");
-        ImGui::PopTextWrapPos();
-        ImGui::Spacing();
-        if (ImGui::Button("Ya, reset", ImVec2(120.0f, 0.0f))) {
-            options.request_reset_guest.store(true);
-            ImGui::CloseCurrentPopup();
+        if (ImGui::BeginTabItem("Sistem")) {
+            ImGui::TextDisabled("Fitur aktif hanya selama match berjalan");
+            ImGui::Separator();
+            if (ImGui::Button("Reset guest...", ImVec2(-FLT_MIN, 0.0f))) {
+                ImGui::OpenPopup("Reset guest?");
+            }
+            if (ImGui::BeginPopupModal("Reset guest?", nullptr,
+                                       ImGuiWindowFlags_AlwaysAutoResize)) {
+                ImGui::TextWrapped(
+                    "Hapus seluruh data lokal game lalu jalankan ulang sebagai guest?");
+                ImGui::Spacing();
+                if (ImGui::Button("Ya, reset", ImVec2(120.0f, 0.0f))) {
+                    options.request_reset_guest.store(true);
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Batal", ImVec2(120.0f, 0.0f))) {
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::Spacing();
+            if (ImGui::Button("Keluar", ImVec2(-FLT_MIN, 0.0f))) {
+                g_running.store(false);
+            }
+            ImGui::EndTabItem();
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Batal", ImVec2(120.0f, 0.0f))) {
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-
-    ImGui::Spacing();
-    if (ImGui::Button("Keluar", ImVec2(-FLT_MIN, 0.0f))) {
-        g_running.store(false);
+        ImGui::EndTabBar();
     }
     ImGui::End();
 }
@@ -769,8 +778,8 @@ public:
                                 static_cast<float>(display_.height));
         io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
         io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
-        apply_theme(display_);
-        io.FontGlobalScale = ui_scale_for(display_);
+        apply_theme();
+        io.FontGlobalScale = 1.0f;
 
         if (!ImGui_ImplOpenGL3_Init("#version 300 es")) {
             log_line("ImGui_ImplOpenGL3_Init gagal");
@@ -779,8 +788,8 @@ public:
             return false;
         }
         imgui_ready_ = true;
-        log_line(fmt("overlay siap %dx%d rot=%d scale=%.2f", display_.width,
-                     display_.height, display_.rotation, ui_scale_for(display_)));
+        log_line(fmt("overlay siap %dx%d rot=%d", display_.width,
+                     display_.height, display_.rotation));
         return true;
     }
 
@@ -817,8 +826,8 @@ public:
         ImGui_ImplOpenGL3_NewFrame();
         ImGui::NewFrame();
 
-        render_esp(snap, options, display_, ui_scale_for(display_));
-        render_menu(snap, options, ui_scale_for(display_));
+        render_esp(snap, options, display_, 1.0f);
+        render_menu(snap, options, 1.0f);
 
         ImGui::Render();
         glViewport(0, 0, display_.width, display_.height);
