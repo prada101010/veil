@@ -158,6 +158,12 @@ void test_emulator() {
     CHECK(result.ok);
     CHECK(result.out.x0 == 0x1020304050607080ULL);
 
+    // DMB ISH has no effect in the single-threaded getter emulator.
+    mem.put_insn(0x10A0, 0xD5033BBFu);
+    mem.put_insn(0x10A4, 0xD65F03C0u);
+    result = emulate(mem, 0x10A0, {}, exec, 64);
+    CHECK(result.ok);
+
     // Step limit.
     mem.put_insn(0x1030, 0x14000000u); // b 0x1030
     result = emulate(mem, 0x1030, {}, exec, 8);

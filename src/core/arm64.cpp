@@ -496,6 +496,11 @@ private:
         if ((insn & 0xFFFFF000u) == 0xD5032000u) {
             return true;
         }
+        const uint32_t barrier = insn & 0xFFFFF0FFu;
+        if (barrier == 0xD50330BFu || barrier == 0xD503309Fu ||
+            barrier == 0xD50330DFu) {
+            return true;
+        }
 
         // ADRP
         if ((insn & 0x9F000000u) == 0x90000000u) {
