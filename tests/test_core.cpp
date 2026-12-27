@@ -123,6 +123,17 @@ void test_emulator() {
     CHECK(result.ok);
     CHECK(result.out.reads.empty());
 
+    // LDAXR X0, [X19] is a read for getter emulation; its acquire bit is inert.
+    mem.put_u64(0x3000, 0x8877665544332211ULL);
+    mem.put_insn(0x1070, 0xC85FFE60u);
+    mem.put_insn(0x1074, 0xD65F03C0u);
+    std::vector<uint64_t> regs(20);
+    regs[19] = 0x3000;
+    result = emulate(mem, 0x1070, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x8877665544332211ULL);
+    CHECK(result.out.reads.size() == 1);
+
     // Step limit.
     mem.put_insn(0x1030, 0x14000000u); // b 0x1030
     result = emulate(mem, 0x1030, {}, exec, 8);

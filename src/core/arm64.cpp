@@ -423,6 +423,20 @@ private:
         return true;
     }
 
+    bool exec_load_exclusive(uint64_t at_pc, uint32_t insn) {
+        const uint8_t size = static_cast<uint8_t>(1u << ((insn >> 30) & 3));
+        if (size != 4 && size != 8) {
+            fail(EmuErrorKind::Unsupported, at_pc, insn, 0);
+            return true;
+        }
+        const size_t rn = (insn >> 5) & 31;
+        const size_t rt = insn & 31;
+        uint64_t value = 0;
+        if (!read_data(at_pc, insn, get_base(rn), size, value)) return true;
+        setx(rt, value, size * 8);
+        return true;
+    }
+
     bool step(uint64_t at_pc, uint32_t insn) {
         pc = at_pc + 4;
         auto unsupported = [&]() {
@@ -761,6 +775,9 @@ private:
         }
 
         // Load/store register unsigned immediate / unscaled
+        if ((insn & 0x3F7F0000u) == 0x085F0000u) {
+            return exec_load_exclusive(at_pc, insn);
+        }
         if ((insn & 0x3A000000u) == 0x28000000u) {
             return exec_pair(at_pc, insn);
         }
