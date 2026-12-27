@@ -175,18 +175,19 @@ private:
             }
             return true;
         }
-        if (!read_raw(at_pc, insn, addr, size, out)) {
-            bool complete = true;
-            out = 0;
-            for (uint8_t i = 0; i < size; ++i) {
-                auto it = shadow_bytes.find(addr + i);
-                if (it == shadow_bytes.end()) {
-                    complete = false;
-                    break;
-                }
-                out |= uint64_t(it->second) << (i * 8);
+        bool fully_shadowed = true;
+        out = 0;
+        for (uint8_t i = 0; i < size; ++i) {
+            auto it = shadow_bytes.find(addr + i);
+            if (it == shadow_bytes.end()) {
+                fully_shadowed = false;
+                break;
             }
-            if (!complete) return false;
+            out |= uint64_t(it->second) << (i * 8);
+        }
+        if (fully_shadowed) return true;
+        if (!read_raw(at_pc, insn, addr, size, out)) {
+            return false;
         }
         for (uint8_t i = 0; i < size; ++i) {
             auto it = shadow_bytes.find(addr + i);

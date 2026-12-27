@@ -148,6 +148,16 @@ void test_emulator() {
     CHECK(mem.read(0x3010, &unchanged, sizeof(unchanged)));
     CHECK(unchanged == 0x1111222233334444ULL);
 
+    // A fully shadowed address needs no backing memory read.
+    mem.put_insn(0x1090, 0xC808FE60u);
+    mem.put_insn(0x1094, 0xC85FFE60u);
+    mem.put_insn(0x1098, 0xD65F03C0u);
+    regs[0] = 0x1020304050607080ULL;
+    regs[19] = 0x4010;
+    result = emulate(mem, 0x1090, regs, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.x0 == 0x1020304050607080ULL);
+
     // Step limit.
     mem.put_insn(0x1030, 0x14000000u); // b 0x1030
     result = emulate(mem, 0x1030, {}, exec, 8);
