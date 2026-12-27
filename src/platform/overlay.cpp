@@ -378,8 +378,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                     if (origin.pos) {
                         aim_target = select_aim_target(
                             *mem, reader, last_col.entities, *origin.pos, *aim_base,
-                            options.aim_fov.load(), hit_part_at(options.aim_part.load()),
-                            options.ignore_knockdown.load());
+                            options.aim_fov.load(), hit_part_at(options.aim_part.load()));
                     } else {
                         aim_target.reset();
                     }
@@ -554,6 +553,7 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
         ImGui::EndCombo();
     }
     ImGui::EndDisabled();
+    ImGui::TextDisabled("Filter silent aim: team check, visible, ignore knock");
     ImGui::TextDisabled("Aktif hanya selama match berjalan");
 
     ImGui::Separator();

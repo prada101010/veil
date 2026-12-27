@@ -67,12 +67,13 @@ struct AimTarget {
     std::optional<HeadHandle> handle;
 };
 
-// Memilih musuh terlihat (fail-closed), hidup, bukan tim, dengan sudut
-// terkecil dari arah bidik saat ini pada hit part yang dipilih.
+// Memilih musuh terlihat (fail-closed), hidup, bukan tim, dan tidak knockdown
+// dengan sudut terkecil dari arah bidik saat ini pada hit part yang dipilih.
+// Team check, visible check, dan ignore knock selalu aktif untuk silent aim.
 std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReader &reader,
                                            const std::vector<EspEntity> &entities,
                                            const Vec3 &origin, const Quat &aim, float fov_deg,
-                                           HitPart part, bool ignore_knockdown);
+                                           HitPart part);
 
 // Menulis rotasi aim saat pelatuk terdeteksi lalu mengembalikan rotasi awal
 // ketika tembakan selesai atau match berakhir.

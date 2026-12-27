@@ -116,7 +116,7 @@ void FireTracker::reset() {
 std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReader &reader,
                                            const std::vector<EspEntity> &entities,
                                            const Vec3 &origin, const Quat &aim, float fov_deg,
-                                           HitPart part, bool ignore_knockdown) {
+                                           HitPart part) {
     if (!origin.is_finite()) {
         return std::nullopt;
     }
@@ -130,11 +130,9 @@ std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReade
 
     std::optional<AimTarget> best;
     for (const auto &entity : entities) {
-        // Fail-closed: hanya musuh yang sudah lolos team check dan terlihat.
-        if (!entity.visible) {
-            continue;
-        }
-        if (ignore_knockdown && entity.knocked) {
+        // Fail-closed: team check sudah dilakukan saat koleksi; visible check
+        // dan ignore knock selalu aktif tanpa mengikuti toggle menu.
+        if (!entity.visible || entity.knocked) {
             continue;
         }
         auto check = player_hit_part_position(mem, reader, entity.player, part, entity.root,
