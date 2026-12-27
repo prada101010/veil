@@ -99,6 +99,23 @@ void test_emulator() {
     CHECK(!result.ok);
     CHECK(result.error.kind == EmuErrorKind::Unsupported);
 
+    // Standard function prologue/epilogue must use the emulator's private stack.
+    mem.put_insn(0x1040, 0xA9BF7BFDu); // stp x29, x30, [sp, #-16]!
+    mem.put_insn(0x1044, 0x910003FDu); // add x29, sp, #0
+    mem.put_insn(0x1048, 0xA8C17BFDu); // ldp x29, x30, [sp], #16
+    mem.put_insn(0x104C, 0xD65F03C0u); // ret
+    result = emulate(mem, 0x1040, {}, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.reads.empty());
+
+    // A getter may save LR with STUR and restore it with LDUR on SP.
+    mem.put_insn(0x1050, 0xF81F0FFEu); // stur x30, [sp, #-16]
+    mem.put_insn(0x1054, 0xF85F03FEu); // ldur x30, [sp, #-16]
+    mem.put_insn(0x1058, 0xD65F03C0u); // ret
+    result = emulate(mem, 0x1050, {}, exec, 64);
+    CHECK(result.ok);
+    CHECK(result.out.reads.empty());
+
     // Step limit.
     mem.put_insn(0x1030, 0x14000000u); // b 0x1030
     result = emulate(mem, 0x1030, {}, exec, 8);

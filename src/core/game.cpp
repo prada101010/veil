@@ -460,9 +460,16 @@ bool resolve_static_fields(const ProcessMem &mem, StaticInfo &out, std::string &
         }
         EmuResult result = emulate(mem, addr, {}, mem.exec_ranges, MAX_STATIC_METHOD_STEPS);
         if (!result.ok) {
+            std::string code;
+            for (uint64_t offset = 0; offset < 16; offset += 4) {
+                uint32_t instruction = 0;
+                if (!mem.read_u32(addr + offset, instruction)) break;
+                if (!code.empty()) code += " ";
+                code += fmt("%08X", instruction);
+            }
             notes.push_back(fmt("%s@0x%llX(%s) emu gagal: %s", getter.label,
                                 static_cast<unsigned long long>(addr), mode ? mode : "?",
-                                result.error.str().c_str()));
+                                result.error.str().c_str()) + " code=[" + code + "]");
             continue;
         }
         const auto &emu = result.out;
