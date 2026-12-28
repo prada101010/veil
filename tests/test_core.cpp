@@ -988,8 +988,6 @@ void test_anticheat_plan() {
     CHECK(RVA_ANOGS_ROOT_CTX_PTR + 8 <= RVA_ANOGS_TDM_READY);
     CHECK(OFF_ANOGS_ROOT_CTX_RESULT != OFF_ANOGS_ROOT_CTX_READY);
     CHECK((base + RVA_ANOGS_ROOT_CTX_PTR) > base);
-    CHECK(RVA_IL2CPP_ANOSDK_SLOTS.size() == 7);
-    CHECK(OFF_DAPAGL_DETECT_FLAGS.size() == 5);
 
     std::istringstream maps(
         "7000000000-7000001000 r--p 00000000 00:00 0 /x/libanogs.so\n"

@@ -244,7 +244,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             bool all = anticheat.root_patched() && anticheat.reports_patched() &&
                        anticheat.tdm_patched();
             next_anticheat_refresh =
-                now + (all ? std::chrono::milliseconds(50) : std::chrono::milliseconds(100));
+                now + (all ? std::chrono::milliseconds(250) : std::chrono::milliseconds(100));
         }
 
         if (!have_static) {

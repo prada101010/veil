@@ -45,12 +45,6 @@ bool resolve_static_fields(ProcessMem &mem, uint64_t libil2cpp_base, uint64_t cl
     return true;
 }
 
-bool write_u64_if_different(ProcessMem &mem, uint64_t addr, uint64_t value) {
-    uint8_t bytes[8];
-    std::memcpy(bytes, &value, sizeof(bytes));
-    return write_if_different(mem, addr, bytes, sizeof(bytes));
-}
-
 } // namespace
 
 std::vector<uint64_t> parse_library_bases(std::istream &maps, const char *needle) {
@@ -112,7 +106,6 @@ void AntiCheatPatcher::reset() {
     root_patched_ = false;
     tdm_patched_ = false;
     reports_patched_ = false;
-    ggp_patched_ = false;
     failure_logged_ = false;
     active_logged_ = false;
     attempts_ = 0;
@@ -127,7 +120,6 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
     }
 
     const uint64_t base = libanogs_base_;
-    const uint64_t zero_ret = base + RVA_ANOGS_ZERO_RET;
     const uint8_t zero = 0;
     const uint8_t one = 1;
     std::string newly;
@@ -136,31 +128,9 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
     if (reports_patched_) {
         uint64_t sf = 0;
         uint8_t flag = 0;
-        bool ok = resolve_static_fields(mem, mem.base, RVA_IL2CPP_CLFIIKMGKHI_CLASS_SLOT, sf) &&
-                  mem.read(sf + OFF_CLFIIKMGKHI_REPORT_ENABLED, &flag, 1) && flag == 0;
-        for (uint64_t rva : RVA_IL2CPP_ANOSDK_SLOTS) {
-            uint64_t slot = 0;
-            if (!ok || !mem.read_u64(mem.base + rva, slot) || slot != zero_ret) {
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
+        if (!resolve_static_fields(mem, mem.base, RVA_IL2CPP_CLFIIKMGKHI_CLASS_SLOT, sf) ||
+            !mem.read(sf + OFF_CLFIIKMGKHI_REPORT_ENABLED, &flag, 1) || flag != 0) {
             reports_patched_ = false;
-        }
-    }
-    if (ggp_patched_) {
-        uint64_t sf = 0;
-        bool ok = resolve_static_fields(mem, mem.base, RVA_IL2CPP_DAPAGL_CLASS_SLOT, sf);
-        for (uint64_t off : OFF_DAPAGL_DETECT_FLAGS) {
-            uint8_t flag = 1;
-            if (!ok || !mem.read(sf + off, &flag, 1) || flag != 0) {
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
-            ggp_patched_ = false;
         }
     }
     if (root_patched_) {
@@ -174,34 +144,12 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
 
     // 1) Disable the managed ffantihack reporting gate. FJJKLDNGCPI returns an
     //    empty list and BMDBAAOLLHJ/BNHHNJJOLAE/NODIGEBNJBC short-circuit.
-    //    Also redirect the libanogs P/Invoke report slots to a zero-return thunk.
     if (!reports_patched_) {
         uint64_t sf = 0;
-        bool ok = resolve_static_fields(mem, mem.base, RVA_IL2CPP_CLFIIKMGKHI_CLASS_SLOT, sf) &&
-                  write_if_different(mem, sf + OFF_CLFIIKMGKHI_REPORT_ENABLED, &zero, 1);
-        if (ok) {
-            for (uint64_t rva : RVA_IL2CPP_ANOSDK_SLOTS) {
-                ok = write_u64_if_different(mem, mem.base + rva, zero_ret) && ok;
-            }
-        }
-        if (ok) {
+        if (resolve_static_fields(mem, mem.base, RVA_IL2CPP_CLFIIKMGKHI_CLASS_SLOT, sf) &&
+            write_if_different(mem, sf + OFF_CLFIIKMGKHI_REPORT_ENABLED, &zero, 1)) {
             reports_patched_ = true;
-            newly += " reports=clean";
-        }
-    }
-
-    // 1b) Clear managed GGP detection flags (aim behavior checks).
-    if (!ggp_patched_) {
-        uint64_t sf = 0;
-        if (resolve_static_fields(mem, mem.base, RVA_IL2CPP_DAPAGL_CLASS_SLOT, sf)) {
-            bool ok = true;
-            for (uint64_t off : OFF_DAPAGL_DETECT_FLAGS) {
-                ok = write_if_different(mem, sf + off, &zero, 1) && ok;
-            }
-            if (ok) {
-                ggp_patched_ = true;
-                newly += " ggp=off";
-            }
+            newly += " reports=off";
         }
     }
 
@@ -254,8 +202,7 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
         return std::string("[anticheat] incomplete patch (base=") + base_text + "): reports=" +
                (reports_patched_ ? "ok" : "fail") +
                " root=" + (root_patched_ ? "ok" : "fail") +
-               " tdm=" + (tdm_patched_ ? "ok" : "fail") +
-               " ggp=" + (ggp_patched_ ? "ok" : "fail");
+               " tdm=" + (tdm_patched_ ? "ok" : "fail");
     }
     return {};
 }
