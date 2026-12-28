@@ -70,6 +70,7 @@ struct AimTarget {
 };
 
 struct AimEntityFilter {
+    bool ignore_knockdown = true;
     bool ignore_morse = true;
     bool ignore_wukong = true;
     bool ignore_orion = true;
@@ -81,7 +82,7 @@ bool aim_entity_eligible(const EspEntity &entity, const AimEntityFilter &filter 
 // Memilih musuh terlihat (fail-closed), hidup, bukan tim, tidak knockdown,
 // serta mengikuti filter skill (Morse/Wukong/Orion) dengan sudut terkecil dari
 // arah bidik saat ini pada hit part yang dipilih.
-// Team check, visible check, dan ignore knock selalu aktif untuk silent aim.
+// Team check dan visible check selalu aktif; filter knockdown/skill bisa diatur.
 std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReader &reader,
                                            const std::vector<EspEntity> &entities,
                                            const Vec3 &origin, const Quat &aim, float fov_deg,
@@ -100,6 +101,14 @@ public:
 private:
     std::optional<Quat> original_;
     std::optional<Quat> written_;
+    std::optional<Quat> original_camera_;
+    uint64_t lock_addr_ = 0;
+    uint32_t lock_original_ = 0;
+    uint64_t lock_ptr_addr_ = 0;
+    uint64_t lock_saved_ptr_ = 0;
+    uint32_t lock_saved_value_ = 0;
+    int lock_kind_ = 0; // 0 none, 1 bitarray OR, 2 raw, 3 hash, 4 borrowed bitarray, 5 already
+    bool lock_tried_ = false;
     bool wrote_once_ = false;
 };
 

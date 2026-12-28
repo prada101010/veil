@@ -991,7 +991,8 @@ bool resolve_state(const ProcessMem &mem, const StaticInfo &info,
     }
     uint64_t match_ctx = 0;
     if (!mem.read_u64(match_game + OFF_MATCH_GAME_MATCH, match_ctx)) {
-        return true;
+        err = "gagal baca m_Match";
+        return false;
     }
     if (match_ctx == 0) {
         return true;
@@ -1002,7 +1003,8 @@ bool resolve_state(const ProcessMem &mem, const StaticInfo &info,
     }
     uint64_t local_player = 0;
     if (!mem.read_u64(match_ctx + OFF_MATCH_LOCAL_PLAYER, local_player)) {
-        return true;
+        err = "gagal baca local_player";
+        return false;
     }
     if (local_player == 0) {
         return true;
@@ -1099,6 +1101,13 @@ std::optional<int32_t> read_player_team_field(const Memory &mem, uint64_t player
     return mem_i32(mem, player + OFF_PLAYER_TEAM_INDEX);
 }
 
+std::optional<uint8_t> read_player_id_team_field(const Memory &mem, uint64_t player) {
+    if (!is_user_ptr(player)) {
+        return std::nullopt;
+    }
+    return mem_u8(mem, player + OFF_PLAYER_ID_TEAM);
+}
+
 std::optional<int32_t> player_team(const ProcessMem &mem, uint64_t player, std::string *err) {
     if (auto direct = read_player_team_field(mem, player)) {
         return direct;
@@ -1135,8 +1144,14 @@ TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local) {
 
 std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
                                 std::string *err) {
+    // MatchGame.IsSameTeam compares PlayerID byte (+0x488), not only TeamIndex.
+    auto local_pid_team = read_player_id_team_field(mem, judge.local);
+    auto enemy_pid_team = read_player_id_team_field(mem, enemy);
     std::string enemy_err;
     auto enemy_team = player_team(mem, enemy, &enemy_err);
+    if (local_pid_team && enemy_pid_team && *local_pid_team == *enemy_pid_team) {
+        return true;
+    }
     if (judge.local_team && enemy_team) {
         return *judge.local_team == *enemy_team;
     }
@@ -1696,11 +1711,11 @@ const char *hit_part_id(HitPart part) {
 
 const char *hit_part_label(HitPart part) {
     static const char *labels[] = {
-        "Kepala",         "Leher",          "Dada",           "Pinggul",
-        "Lengan Kiri",    "Lengan Bawah Kiri", "Lengan Kanan", "Lengan Bawah Kanan",
-        "Paha Kiri",      "Betis Kiri",     "Paha Kanan",     "Betis Kanan",
-        "Kaki Kiri",      "Kaki Kanan",     "Tangan Kiri",    "Tangan Kanan",
-        "Selangka Kiri",  "Selangka Kanan", "Titik Lemah",
+        "Head",          "Neck",          "Chest",         "Hips",
+        "Left Arm",      "Left Forearm",  "Right Arm",     "Right Forearm",
+        "Left Thigh",    "Left Shin",     "Right Thigh",   "Right Shin",
+        "Left Foot",     "Right Foot",    "Left Hand",     "Right Hand",
+        "Left Clavicle", "Right Clavicle", "Weak Point",
     };
     int index = static_cast<int>(part);
     if (index < 0 || index >= HIT_PART_COUNT) {
@@ -2072,6 +2087,7 @@ CameraMatrix resolve_camera(const ProcessMem &mem, TransformReader &reader,
         candidates.emplace_back("get_GameCamera", out.x0);
     }
 
+    thread_local CameraMatrix last_good;
     std::vector<uint64_t> tried;
     std::string reasons;
     for (const auto &candidate : candidates) {
@@ -2089,11 +2105,22 @@ CameraMatrix resolve_camera(const ProcessMem &mem, TransformReader &reader,
         std::string why;
         if (try_managed_camera(mem, reader, managed, candidate.first, field_offset,
                                local_player, references, result, why)) {
+            last_good = result;
             if (note) *note = result.source;
             return result;
         }
         if (!reasons.empty()) reasons += " | ";
         reasons += why;
+    }
+    if (last_good.valid) {
+        for (const auto &candidate : candidates) {
+            if (candidate.second == last_good.managed_camera) {
+                result = last_good;
+                result.source += "/stale";
+                if (note) *note = result.source;
+                return result;
+            }
+        }
     }
     if (note) {
         if (reasons.empty()) {
@@ -2365,20 +2392,6 @@ bool launch_game(std::string &how, std::string &err) {
     return false;
 }
 
-bool clear_game_data(std::string &output, std::string &err) {
-    CommandResult result =
-        run_command({"/system/bin/pm", "clear", GAME_PACKAGE}, true, true);
-    output = trim_ascii(result.output);
-    if (result.ok && result.output.find("Success") != std::string::npos) {
-        return true;
-    }
-    err = "pm clear gagal";
-    if (!output.empty()) {
-        err += ": " + output;
-    } else {
-        err += fmt(" (status=%d)", result.status);
-    }
-    return false;
-}
+
 
 } // namespace esp

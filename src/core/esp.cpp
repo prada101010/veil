@@ -202,7 +202,8 @@ float fov_circle_radius(const float m[16], float screen_width, float screen_heig
     if (!std::isfinite(focal) || focal <= 0.0f) {
         return 0.0f;
     }
-    const float angle = std::clamp(fov_deg, 0.5f, 89.0f) * 3.14159265358979323846f / 180.0f;
+    const float angle =
+        std::clamp(fov_deg, 1.0f, 178.0f) * 0.5f * 3.14159265358979323846f / 180.0f;
     float radius = std::tan(angle) * focal;
     if (!std::isfinite(radius) || radius <= 0.0f) {
         return 0.0f;

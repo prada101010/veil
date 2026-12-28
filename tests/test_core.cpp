@@ -524,13 +524,13 @@ void test_projection() {
     bad[0] = NAN;
     CHECK(!valid_view_proj(bad));
 
-    // FOV circle radius matches tan(fov) * focal pixel scale.
+    // FOV circle radius matches tan(fov/2) * focal pixel scale.
     const float r45 = fov_circle_radius(identity_proj, 1920.0f, 1080.0f, 45.0f);
-    CHECK(std::fabs(r45 - 750.0f) < 0.05f);
+    CHECK(std::fabs(r45 - 750.0f * std::tan(22.5f * 3.14159265f / 180.0f)) < 0.05f);
     const float r30 = fov_circle_radius(identity_proj, 1920.0f, 1080.0f, 30.0f);
-    CHECK(std::fabs(r30 - 750.0f * std::tan(30.0f * 3.14159265f / 180.0f)) < 0.05f);
+    CHECK(std::fabs(r30 - 750.0f * std::tan(15.0f * 3.14159265f / 180.0f)) < 0.05f);
     const float r90 = fov_circle_radius(identity_proj, 1920.0f, 1080.0f, 90.0f);
-    CHECK(r90 > 0.0f && r90 <= std::hypot(1920.0f, 1080.0f) * 2.0f + 0.01f);
+    CHECK(std::fabs(r90 - 750.0f) < 0.05f);
     CHECK(fov_circle_radius(identity_proj, 1920.0f, 1080.0f, NAN) == 0.0f);
     CHECK(fov_circle_radius(identity_proj, 0.0f, 1080.0f, 45.0f) == 0.0f);
     CHECK(fov_circle_radius(bad, 1920.0f, 1080.0f, 45.0f) == 0.0f);
@@ -724,6 +724,8 @@ void test_direct_player_fields() {
     mem.put_i32(player + OFF_PLAYER_TEAM_INDEX, 7);
     CHECK(read_player_team_field(mem, player).value_or(-99) == 7);
     CHECK(!read_player_team_field(mem, 0).has_value());
+    mem.put_u8(player + OFF_PLAYER_ID_TEAM, 3);
+    CHECK(read_player_id_team_field(mem, player).value_or(255) == 3);
 
     const uint64_t vis_b = 0x21000;
     const uint64_t vis_a = 0x21100;
@@ -953,10 +955,11 @@ void test_aim_eligibility() {
     CHECK(aim_entity_eligible(e));
     e.in_stealth = true;
     CHECK(!aim_entity_eligible(e));
-    CHECK(aim_entity_eligible(e, AimEntityFilter{false, true, true}));
+    CHECK(aim_entity_eligible(e, AimEntityFilter{true, false, true, true}));
     e.in_stealth = false;
     e.knocked = true;
     CHECK(!aim_entity_eligible(e));
+    CHECK(aim_entity_eligible(e, AimEntityFilter{false, true, true, true}));
     e.knocked = false;
     e.visible = false;
     CHECK(!aim_entity_eligible(e));
@@ -964,9 +967,9 @@ void test_aim_eligibility() {
     e.in_skill_transform = true;
     e.wearing_camouflage = true;
     CHECK(!aim_entity_eligible(e));
-    CHECK(aim_entity_eligible(e, AimEntityFilter{true, false, false}));
-    CHECK(!aim_entity_eligible(e, AimEntityFilter{true, false, true}));
-    CHECK(!aim_entity_eligible(e, AimEntityFilter{true, true, false}));
+    CHECK(aim_entity_eligible(e, AimEntityFilter{true, true, false, false}));
+    CHECK(!aim_entity_eligible(e, AimEntityFilter{true, true, false, true}));
+    CHECK(!aim_entity_eligible(e, AimEntityFilter{true, true, true, false}));
 }
 
 } // namespace

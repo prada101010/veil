@@ -19,12 +19,12 @@ struct EspOptions {
     std::atomic<bool> esp_ignore_orion{false};
     std::atomic<bool> silent_aim{true};
     std::atomic<bool> show_fov{false};
+    std::atomic<bool> aim_ignore_knockdown{true};
     std::atomic<bool> aim_ignore_morse{true};
     std::atomic<bool> aim_ignore_wukong{true};
     std::atomic<bool> aim_ignore_orion{true};
     std::atomic<float> aim_fov{60.0f};
     std::atomic<int> aim_part{0};
-    std::atomic<bool> request_reset_guest{false};
 };
 
 int run_overlay(int forced_pid, EspOptions &options);

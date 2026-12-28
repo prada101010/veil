@@ -50,6 +50,8 @@ constexpr uint64_t OFF_MATCH_HASHSET = 0x668;
 constexpr uint64_t OFF_MATCH_PLAYER = 0x680;
 
 constexpr uint64_t OFF_PLAYER_TEAM_INDEX = 0x4A8;
+constexpr uint64_t OFF_PLAYER_ID = 0x480;
+constexpr uint64_t OFF_PLAYER_ID_TEAM = 0x488;
 constexpr uint64_t OFF_PLAYER_IS_DEAD = 0x7C;
 constexpr uint64_t OFF_PLAYER_IS_PENDING_REVIVE = 0xB04;
 constexpr uint64_t OFF_PLAYER_PRI_DATA_POOL = 0x70;
@@ -122,6 +124,8 @@ constexpr uint64_t RVA_GET_HAND_BONE_RIGHT = 0x73A2720;
 constexpr uint64_t RVA_GET_NECK_BONE = 0x73A2868;
 
 constexpr uint64_t OFF_CURRENT_AIM_ROTATION = 0x68C;
+constexpr uint64_t OFF_CAMERA_AIM_ROTATION = 0x6A8;
+constexpr uint64_t OFF_LOCK_CAMERA_ROTATION = 0x2300;
 constexpr uint64_t RVA_GET_GAME_CAMERA = 0x74B0158;
 constexpr uint64_t RVA_GET_NICKNAME = 0x7219684;
 constexpr uint64_t RVA_GET_ACTIVE_WEAPON = 0x72007C0;
@@ -335,6 +339,7 @@ bool resolve_state(const ProcessMem &mem, const StaticInfo &info,
 bool player_is_plausible(const Memory &mem, uint64_t player);
 PlayerCandidates scan_players(const Memory &mem, uint64_t match_ctx);
 std::optional<int32_t> read_player_team_field(const Memory &mem, uint64_t player);
+std::optional<uint8_t> read_player_id_team_field(const Memory &mem, uint64_t player);
 std::optional<int32_t> player_team(const ProcessMem &mem, uint64_t player, std::string *err = nullptr);
 TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local);
 std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
@@ -377,6 +382,5 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
 
 bool parse_launcher_component(const std::string &stdout_text, std::string &component);
 bool launch_game(std::string &how, std::string &err);
-bool clear_game_data(std::string &output, std::string &err);
 
 } // namespace esp

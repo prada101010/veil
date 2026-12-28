@@ -56,7 +56,7 @@ struct Snapshot {
     bool in_match = false;
     CameraMatrix camera;
     std::vector<EspEntity> entities;
-    std::string status = "Memulai...";
+    std::string status = "Starting...";
 };
 
 struct SharedSnapshot {
@@ -91,7 +91,7 @@ void on_signal(int) {
 }
 
 void log_line(const std::string &line) {
-    std::fprintf(stderr, "[veil] %s\n", line.c_str());
+    std::fprintf(stderr, "[inclinatur] %s\n", line.c_str());
     std::fflush(stderr);
 }
 
@@ -141,27 +141,6 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
     };
 
     while (g_running.load()) {
-        if (options.request_reset_guest.exchange(false)) {
-            release_aim();
-            std::string output;
-            std::string err;
-            bool ok = clear_game_data(output, err);
-            log_line(ok ? ("reset guest berhasil: " + output) : ("reset guest gagal: " + err));
-            Snapshot snap;
-            snap.status = ok ? "Data game dihapus; meluncurkan ulang..." : "Reset guest gagal: " + err;
-            publish(shared, std::move(snap));
-            mem.reset();
-            have_static = false;
-            state.reset();
-            state_errors = 0;
-            reset_match_cache();
-            last_launch = FireClock::time_point{};
-            if (!ok) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-            }
-            continue;
-        }
-
         if (!mem) {
             release_aim();
             std::string err;
@@ -183,7 +162,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                         continue;
                     }
                     if (!il2cpp_metadata_ready(candidate)) {
-                        last_err = fmt("pid %d libil2cpp belum siap (base 0x%llX, "
+                        last_err = fmt("pid %d libil2cpp not ready (base 0x%llX, "
                                        "s_TypeInfoTable=0)",
                                        pid, static_cast<unsigned long long>(candidate.base));
                         continue;
@@ -203,16 +182,16 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                         std::string how;
                         std::string launch_err;
                         if (launch_game(how, launch_err)) {
-                            log_line("game belum jalan; diluncurkan via " + how);
+                            log_line("game not running; launched via " + how);
                             Snapshot snap;
-                            snap.status = "Game diluncurkan via " + how + ", menunggu proses...";
+                            snap.status = "Game launched via " + how + ", waiting for process...";
                             publish(shared, std::move(snap));
                         } else {
                             log_line(launch_err);
                         }
                     }
                     Snapshot snap;
-                    snap.status = "Menunggu game berjalan...";
+                    snap.status = "Waiting for game to start...";
                     publish(shared, std::move(snap));
                     if (!g_running.load()) {
                         break;
@@ -223,12 +202,12 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             }
             if (!connected) {
                 if (err != last_connect_error) {
-                    log_line("koneksi gagal: " + err);
+                    log_line("connection failed: " + err);
                     last_connect_error = err;
                 }
                 Snapshot snap;
-                snap.status = forced_pid > 0 ? fmt("Menunggu pid %d: %s", forced_pid, err.c_str())
-                                             : "Proses game ada tapi belum siap: " + err;
+                snap.status = forced_pid > 0 ? fmt("Waiting for pid %d: %s", forced_pid, err.c_str())
+                                             : "Game process found but not ready: " + err;
                 publish(shared, std::move(snap));
                 if (!g_running.load()) {
                     break;
@@ -242,11 +221,11 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             state_errors = 0;
             reader.reset();
             reset_match_cache();
-            log_line(fmt("terhubung ke pid %d (base 0x%llX)", mem->pid,
+            log_line(fmt("connected to pid %d (base 0x%llX)", mem->pid,
                          static_cast<unsigned long long>(mem->base)));
             Snapshot snap;
             snap.connected = true;
-            snap.status = fmt("Terhubung pid %d, menyiapkan offset...", mem->pid);
+            snap.status = fmt("Connected to pid %d, preparing offsets...", mem->pid);
             publish(shared, std::move(snap));
         }
 
@@ -256,10 +235,10 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             StaticInfo found;
             std::string err;
             if (!resolve_static_fields(*mem, found, err)) {
-                log_line("resolusi statis gagal: " + err);
+                log_line("static resolution failed: " + err);
                 Snapshot snap;
                 snap.connected = true;
-                snap.status = "Offset GameFacade belum cocok: " + err;
+                snap.status = "GameFacade offsets do not match: " + err;
                 publish(shared, std::move(snap));
                 if (!g_running.load()) {
                     break;
@@ -269,7 +248,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             }
             static_info = std::move(found);
             have_static = true;
-            log_line(fmt("static fields terverifikasi di 0x%llX",
+            log_line(fmt("static fields verified at 0x%llX",
                          static_cast<unsigned long long>(static_info.block)));
         }
 
@@ -284,7 +263,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                     release_aim();
                     reset_match_cache();
                     state.reset();
-                    log_line("state tidak terbaca, hubung ulang: " + err);
+                    log_line("state unreadable, reconnecting: " + err);
                     mem.reset();
                     have_static = false;
                     state_errors = 0;
@@ -293,7 +272,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                 if (!state) {
                     Snapshot snap;
                     snap.connected = true;
-                    snap.status = "State game belum terbaca: " + err;
+                    snap.status = "Game state not readable yet: " + err;
                     publish(shared, std::move(snap));
                     if (!g_running.load()) {
                         break;
@@ -317,7 +296,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                     if (state) {
                         release_aim();
                         reset_match_cache();
-                        log_line("match selesai/tidak aktif; fitur dimatikan otomatis");
+                        log_line("match ended/inactive; features disabled automatically");
                     }
                     state.reset();
                 }
@@ -328,7 +307,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             Snapshot snap;
             snap.connected = true;
             snap.in_match = false;
-            snap.status = fmt("Menunggu match aktif (pid %d) - fitur nonaktif", mem->pid);
+            snap.status = fmt("Waiting for active match (pid %d) - features disabled", mem->pid);
             publish(shared, std::move(snap));
             if (!g_running.load()) {
                 break;
@@ -351,11 +330,11 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             snap.camera = last_col.camera;
             snap.entities = last_col.entities;
             if (last_col.camera.valid) {
-                snap.status = fmt("Match aktif - musuh %zu - tim %zu - mati/knock %zu",
+                snap.status = fmt("Match active - enemies %zu - team %zu - dead/knock %zu",
                                   snap.entities.size(), last_col.teammates,
                                   last_col.dead_or_knocked);
             } else {
-                snap.status = fmt("Match aktif - musuh %zu - kamera belum valid",
+                snap.status = fmt("Match active - enemies %zu - camera not valid yet",
                                   snap.entities.size());
             }
             if (options.silent_aim.load()) {
@@ -385,7 +364,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                     if (!changed.empty()) changed += ",";
                     changed += "IsPrepareAttack";
                 }
-                log_line(fmt("fire terdeteksi (%s)", changed.c_str()));
+                log_line(fmt("fire detected (%s)", changed.c_str()));
             }
             aim_was_armed = armed;
 
@@ -398,6 +377,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                                              last_col.local_root);
                     if (origin.pos) {
                         AimEntityFilter filter;
+                        filter.ignore_knockdown = options.aim_ignore_knockdown.load();
                         filter.ignore_morse = options.aim_ignore_morse.load();
                         filter.ignore_wukong = options.aim_ignore_wukong.load();
                         filter.ignore_orion = options.aim_ignore_orion.load();
@@ -428,8 +408,8 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                             if (aim_writer.apply(*mem, aim_local, *rotation)) {
                                 if (!aim_logged) {
                                     aim_logged = true;
-                                    log_line(fmt("silent aim menulis rotasi ke %s player 0x%llX "
-                                                 "(jarak %.1fm)",
+                                    log_line(fmt("silent aim wrote rotation to %s player 0x%llX "
+                                                 " (distance %.1fm)",
                                                  hit_part_id(hit_part_at(options.aim_part.load())),
                                                  static_cast<unsigned long long>(
                                                      aim_target->player),
@@ -437,7 +417,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                                 }
                             } else if (!aim_logged) {
                                 aim_logged = true;
-                                log_line("silent aim gagal menulis (cek akses /proc/pid/mem)");
+                                log_line("silent aim write failed (check /proc/pid/mem access)");
                             }
                         }
                     } else if (aim_target->handle) {
@@ -535,7 +515,7 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
     ImGui::SetNextWindowSizeConstraints(ImVec2(280.0f, 220.0f),
                                         ImVec2(max_width, max_height));
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoSavedSettings;
-    if (!ImGui::Begin("veil", nullptr, flags)) {
+    if (!ImGui::Begin("inclinatur", nullptr, flags)) {
         ImGui::End();
         return;
     }
@@ -545,28 +525,28 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
     ImGui::PopTextWrapPos();
     ImGui::Separator();
 
-    if (ImGui::BeginTabBar("veil_tabs")) {
+    if (ImGui::BeginTabBar("inclinatur_tabs")) {
         if (ImGui::BeginTabItem("ESP")) {
-            menu_checkbox("ESP aktif", options.esp_enabled);
-            menu_checkbox("Kotak", options.show_box);
-            menu_checkbox("Nama", options.show_name);
+            menu_checkbox("ESP enabled", options.esp_enabled);
+            menu_checkbox("Box", options.show_box);
+            menu_checkbox("Name", options.show_name);
             menu_checkbox("Health bar", options.show_health);
-            menu_checkbox("Jarak", options.show_distance);
-            menu_checkbox("Senjata", options.show_weapon);
-            menu_checkbox("Alert musuh dekat", options.show_alert);
+            menu_checkbox("Distance", options.show_distance);
+            menu_checkbox("Weapon", options.show_weapon);
+            menu_checkbox("Nearby enemy alert", options.show_alert);
             ImGui::Separator();
-            menu_checkbox("Hanya terlihat", options.visible_only);
-            menu_checkbox("Abaikan knockdown", options.ignore_knockdown);
+            menu_checkbox("Visible only", options.visible_only);
+            menu_checkbox("Ignore knockdown", options.ignore_knockdown);
             ImGui::Separator();
-            menu_checkbox("Abaikan Morse", options.esp_ignore_morse);
-            menu_checkbox("Abaikan Wukong", options.esp_ignore_wukong);
-            menu_checkbox("Abaikan Orion", options.esp_ignore_orion);
-            ImGui::TextDisabled("Team check ESP: selalu aktif");
+            menu_checkbox("Ignore Morse", options.esp_ignore_morse);
+            menu_checkbox("Ignore Wukong", options.esp_ignore_wukong);
+            menu_checkbox("Ignore Orion", options.esp_ignore_orion);
+            ImGui::TextDisabled("ESP team check: always active");
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Aim")) {
             menu_checkbox("Silent aim", options.silent_aim);
-            menu_checkbox("Tampilkan FOV", options.show_fov);
+            menu_checkbox("Show FOV", options.show_fov);
             const bool silent = options.silent_aim.load();
             const bool show_fov = options.show_fov.load();
             ImGui::BeginDisabled(!silent && !show_fov);
@@ -591,37 +571,19 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
                 ImGui::EndCombo();
             }
             ImGui::Separator();
-            menu_checkbox("Abaikan Morse", options.aim_ignore_morse);
-            menu_checkbox("Abaikan Wukong", options.aim_ignore_wukong);
-            menu_checkbox("Abaikan Orion", options.aim_ignore_orion);
+            menu_checkbox("Ignore knockdown", options.aim_ignore_knockdown);
+            menu_checkbox("Ignore Morse", options.aim_ignore_morse);
+            menu_checkbox("Ignore Wukong", options.aim_ignore_wukong);
+            menu_checkbox("Ignore Orion", options.aim_ignore_orion);
             ImGui::EndDisabled();
-            ImGui::TextDisabled("Team check, visible, ignore knock: aktif");
-            ImGui::TextDisabled("Aim aktif hanya selama match");
+            ImGui::TextDisabled("Team check and visible check: always active");
+            ImGui::TextDisabled("Aim active only during a match");
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Sistem")) {
-            ImGui::TextDisabled("Fitur aktif hanya selama match berjalan");
+        if (ImGui::BeginTabItem("System")) {
+            ImGui::TextDisabled("Features active only during a match");
             ImGui::Separator();
-            if (ImGui::Button("Reset guest...", ImVec2(-FLT_MIN, 0.0f))) {
-                ImGui::OpenPopup("Reset guest?");
-            }
-            if (ImGui::BeginPopupModal("Reset guest?", nullptr,
-                                       ImGuiWindowFlags_AlwaysAutoResize)) {
-                ImGui::TextWrapped(
-                    "Hapus seluruh data lokal game lalu jalankan ulang sebagai guest?");
-                ImGui::Spacing();
-                if (ImGui::Button("Ya, reset", ImVec2(120.0f, 0.0f))) {
-                    options.request_reset_guest.store(true);
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Batal", ImVec2(120.0f, 0.0f))) {
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::EndPopup();
-            }
-            ImGui::Spacing();
-            if (ImGui::Button("Keluar", ImVec2(-FLT_MIN, 0.0f))) {
+            if (ImGui::Button("Exit", ImVec2(-FLT_MIN, 0.0f))) {
                 g_running.store(false);
             }
             ImGui::EndTabItem();
@@ -672,7 +634,7 @@ void render_esp(const Snapshot &snap, EspOptions &options, const DisplayInfo &di
 
         if (snap.in_match && options.show_alert.load()) {
             char alert[96];
-            std::snprintf(alert, sizeof(alert), "Musuh dekat <=%.0fm: %zu", NEARBY_RADIUS_M,
+            std::snprintf(alert, sizeof(alert), "Nearby enemies <=%.0fm: %zu", NEARBY_RADIUS_M,
                           nearby);
             ImVec2 text_size = ImGui::CalcTextSize(alert);
             const float pad_x = 10.0f * font_scale;
@@ -803,10 +765,10 @@ void render_esp(const Snapshot &snap, EspOptions &options, const DisplayInfo &di
 }
 
 bool open_surface(ANativeWindow *&window, const DisplayInfo &display) {
-    window = android::ANativeWindowCreator::Create("veil", display.width,
+    window = android::ANativeWindowCreator::Create("SurfaceView", display.width,
                                                    display.height, false);
     if (!window) {
-        log_line("gagal membuat surface overlay");
+        log_line("failed to create overlay surface");
         return false;
     }
     return true;
@@ -847,13 +809,13 @@ public:
         io.FontGlobalScale = 1.0f;
 
         if (!ImGui_ImplOpenGL3_Init("#version 300 es")) {
-            log_line("ImGui_ImplOpenGL3_Init gagal");
+            log_line("ImGui_ImplOpenGL3_Init failed");
             ImGui::DestroyContext();
             shutdown();
             return false;
         }
         imgui_ready_ = true;
-        log_line(fmt("overlay siap %dx%d rot=%d", display_.width,
+        log_line(fmt("overlay ready %dx%d rot=%d", display_.width,
                      display_.height, display_.rotation));
         return true;
     }
@@ -919,7 +881,7 @@ private:
         egl_display_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         if (egl_display_ == EGL_NO_DISPLAY ||
             eglInitialize(egl_display_, nullptr, nullptr) != EGL_TRUE) {
-            log_line("eglInitialize gagal");
+            log_line("eglInitialize failed");
             return false;
         }
 
@@ -928,7 +890,7 @@ private:
         if (eglChooseConfig(egl_display_, config_attributes, &config, 1, &config_count) !=
                 EGL_TRUE ||
             config_count < 1) {
-            log_line("eglChooseConfig gagal");
+            log_line("eglChooseConfig failed");
             return false;
         }
 
@@ -941,11 +903,11 @@ private:
                                         context_attributes);
         egl_surface_ = eglCreateWindowSurface(egl_display_, config, window_, nullptr);
         if (egl_context_ == EGL_NO_CONTEXT || egl_surface_ == EGL_NO_SURFACE) {
-            log_line("eglCreateContext/eglCreateWindowSurface gagal");
+            log_line("eglCreateContext/eglCreateWindowSurface failed");
             return false;
         }
         if (eglMakeCurrent(egl_display_, egl_surface_, egl_surface_, egl_context_) != EGL_TRUE) {
-            log_line("eglMakeCurrent gagal");
+            log_line("eglMakeCurrent failed");
             return false;
         }
         eglSwapInterval(egl_display_, 0);
@@ -975,7 +937,7 @@ bool refresh_display(DisplayInfo &display) {
     display.height = info.height;
     display.rotation = info.orientation;
     input_set_display(display.width, display.height, display.rotation);
-    log_line(fmt("display berubah: %dx%d rot=%d", display.width, display.height,
+    log_line(fmt("display changed: %dx%d rot=%d", display.width, display.height,
                  display.rotation));
     return true;
 }

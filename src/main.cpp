@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/prctl.h>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,16 +24,16 @@ struct Config {
 };
 
 const char *HELP =
-    "veil - overlay utilitas Free Fire 1.135.1 (arm64, root)\n"
+    "inclinatur - Free Fire 1.135.1 utility overlay (arm64, root)\n"
     "\n"
-    "Pemakaian: veil [opsi]\n"
+    "Usage: inclinatur [options]\n"
     "\n"
-    "Opsi:\n"
-    "  --pid <pid>   Pakai proses game tertentu (default: deteksi otomatis; kalau\n"
-    "                game belum jalan, diluncurkan lewat am start / monkey)\n"
-    "  --diag        Diagnostik satu kali, verbose, read-only, tanpa meluncurkan game\n"
-    "  --once        Satu iterasi pembacaan ESP read-only lalu keluar (tanpa menu/launch)\n"
-    "  -h, --help    Tampilkan bantuan ini\n";
+    "Options:\n"
+    "  --pid <pid>   Use a specific game process (default: auto-detect; if the\n"
+    "                game is not running, launch via am start / monkey)\n"
+    "  --diag        One-shot verbose read-only diagnostics, no game launch\n"
+    "  --once        One read-only ESP collection pass then exit (no menu/launch)\n"
+    "  -h, --help    Show this help\n";
 
 bool parse_args(int argc, char **argv, Config &cfg, std::string &err) {
     for (int i = 1; i < argc; ++i) {
@@ -45,7 +46,7 @@ bool parse_args(int argc, char **argv, Config &cfg, std::string &err) {
             cfg.help = true;
         } else if (arg == "--pid") {
             if (i + 1 >= argc) {
-                err = "--pid butuh nomor pid";
+                err = "--pid requires a pid number";
                 return false;
             }
             const char *raw = argv[++i];
@@ -53,17 +54,17 @@ bool parse_args(int argc, char **argv, Config &cfg, std::string &err) {
             errno = 0;
             long value = std::strtol(raw, &end, 10);
             if (errno != 0 || end == raw || *end != '\0' || value <= 0 || value > INT_MAX) {
-                err = std::string("pid tidak valid: ") + raw;
+                err = std::string("invalid pid: ") + raw;
                 return false;
             }
             cfg.pid = static_cast<int>(value);
         } else {
-            err = "argumen tidak dikenal: " + arg;
+            err = "unknown argument: " + arg;
             return false;
         }
     }
     if (cfg.diag && cfg.once) {
-        err = "--diag dan --once tidak bisa digabung";
+        err = "--diag and --once cannot be combined";
         return false;
     }
     return true;
@@ -93,7 +94,7 @@ ConnectOutcome connect_only(const Config &cfg) {
     std::vector<int> pids = find_game_pids();
     if (pids.empty()) {
         out.kind = ConnectKind::NoProcess;
-        out.err = std::string("proses ") + GAME_PACKAGE + " tidak ditemukan";
+        out.err = std::string("process ") + GAME_PACKAGE + " not found";
         return out;
     }
     std::string last_err;
@@ -136,7 +137,7 @@ void print_static_info(const StaticInfo &info) {
                 info.game_mode, static_cast<unsigned long long>(info.local_user_id),
                 static_cast<unsigned long long>(info.current_match_game));
     if (info.candidates.size() > 1) {
-        std::printf("[static] kandidat lain:");
+        std::printf("[static] other candidates:");
         for (size_t i = 0; i < info.candidates.size(); ++i) {
             if (i) std::printf(",");
             std::printf(" 0x%llX:", static_cast<unsigned long long>(info.candidates[i].first));
@@ -182,7 +183,7 @@ int print_error(const char *prefix, const std::string &err) {
 int run_diag(const Config &cfg) {
     ConnectOutcome conn = connect_only(cfg);
     if (conn.kind == ConnectKind::NoProcess) {
-        return print_error("[diag] ", conn.err + " (mode --diag tidak meluncurkan game)");
+        return print_error("[diag] ", conn.err + " (--diag does not launch the game)");
     }
     if (conn.kind != ConnectKind::Connected) {
         return print_error("[diag] ", conn.err);
@@ -203,7 +204,7 @@ int run_diag(const Config &cfg) {
         return print_error("[diag] ", err);
     }
     if (!state) {
-        std::printf("[diag] belum ada match aktif (CurrentMatchGame/m_Match/local player kosong)\n");
+        std::printf("[diag] no active match yet (CurrentMatchGame/m_Match/local player empty)\n");
         return 0;
     }
     std::printf("[state] match_game=0x%llX match_ctx=0x%llX local=0x%llX\n",
@@ -217,7 +218,7 @@ int run_diag(const Config &cfg) {
         std::printf("[local] root=(%.2f,%.2f,%.2f) via %s\n", local_root->first.x,
                     local_root->first.y, local_root->first.z, local_root->second);
     } else {
-        std::printf("[local] root tidak terbaca\n");
+        std::printf("[local] root unreadable\n");
     }
     AimOrigin origin =
         aim_origin(mem, reader, state->local_player,
@@ -238,7 +239,7 @@ int run_diag(const Config &cfg) {
                     aim->y, aim->z, aim->w, aim->forward().x, aim->forward().y,
                     aim->forward().z);
     } else {
-        std::printf("[aim] current: tidak terbaca/tidak valid\n");
+        std::printf("[aim] current: unreadable/invalid\n");
     }
     FireSnapshot fire = FireSnapshot::capture(mem, state->local_player);
     std::printf("[fire] btn_down=%s smart_time=%s is_last_smart=%s aim_count=%s "
@@ -323,7 +324,7 @@ int run_diag(const Config &cfg) {
             std::printf("  root=(%.2f,%.2f,%.2f) via %s\n", root->first.x, root->first.y,
                         root->first.z, root->second);
         } else {
-            std::printf("  root: tidak terbaca\n");
+            std::printf("  root: unreadable\n");
         }
         HeadCheck head =
             player_head_position(mem, reader, player,
@@ -337,7 +338,7 @@ int run_diag(const Config &cfg) {
             }
             std::printf("\n");
         } else {
-            std::printf("  head: tidak terbaca (%s)\n", head.source.c_str());
+            std::printf("  head: unreadable (%s)\n", head.source.c_str());
         }
         for (const auto &note : head.notes) {
             std::printf("  head-note: %s\n", note.c_str());
@@ -358,7 +359,7 @@ int run_diag(const Config &cfg) {
                                 pc.source.c_str());
                 } else {
                     const std::string why = pc.notes.empty() ? "-" : pc.notes.front();
-                    std::printf("  part[%02d] %-17s: gagal (%s)\n", i, hit_part_id(part),
+                    std::printf("  part[%02d] %-17s: failed (%s)\n", i, hit_part_id(part),
                                 why.c_str());
                 }
             }
@@ -383,7 +384,7 @@ int run_diag(const Config &cfg) {
                         camera.m[12 + row]);
         }
     } else {
-        std::printf("[camera] tidak valid: %s\n", camera_note.c_str());
+        std::printf("[camera] invalid: %s\n", camera_note.c_str());
     }
 
     EspCollection col = collect_esp(mem, info, *state, reader, true,
@@ -418,7 +419,7 @@ int run_once(const Config &cfg) {
         return print_error("[once] ", err);
     }
     if (!state) {
-        std::printf("[once] belum ada match aktif\n");
+        std::printf("[once] no active match yet\n");
         return 0;
     }
     TransformReader reader;
@@ -443,11 +444,20 @@ int run_once(const Config &cfg) {
 } // namespace
 
 int main(int argc, char **argv) {
+    prctl(PR_SET_NAME, "com.dts.freefir", 0, 0, 0);
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    if (argc > 0 && argv[0]) {
+        static const char fake[] = "com.dts.freefireth";
+        size_t cap = std::strlen(argv[0]);
+        if (cap >= sizeof(fake) - 1) {
+            std::memcpy(argv[0], fake, sizeof(fake));
+        }
+    }
     Config cfg;
     std::string err;
     if (!parse_args(argc, argv, cfg, err)) {
-        std::fprintf(stderr, "veil: %s\n", err.c_str());
-        std::fprintf(stderr, "Coba 'veil --help'.\n");
+        std::fprintf(stderr, "inclinatur: %s\n", err.c_str());
+        std::fprintf(stderr, "Try 'inclinatur --help'.\n");
         return 2;
     }
     if (cfg.help) {
