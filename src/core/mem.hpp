@@ -10,6 +10,7 @@ namespace esp {
 
 constexpr uint32_t ELF_MAGIC = 0x464C457Fu;
 constexpr const char *GAME_PACKAGE = "com.dts.freefireth";
+constexpr uint64_t RVA_IL2CPP_TYPE_INFO_TABLE = 0xAD057A0;
 
 class Memory {
 public:
@@ -57,6 +58,7 @@ public:
     uint64_t base = 0;
     std::vector<MapRange> lib_maps;
     std::vector<std::pair<uint64_t, uint64_t>> exec_ranges;
+    std::vector<uint64_t> lib_bases;
 
 private:
     void close_fd();
@@ -64,5 +66,8 @@ private:
 
 std::vector<int> find_game_pids();
 bool is_user_ptr(uint64_t addr);
+bool il2cpp_metadata_ready(const ProcessMem &mem);
+std::vector<std::vector<MapRange>> group_lib_instances(
+    const std::vector<MapRange> &maps, const std::vector<uint64_t> &bases);
 
 } // namespace esp

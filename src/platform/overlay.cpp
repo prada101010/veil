@@ -174,13 +174,26 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                 }
             } else {
                 std::vector<int> pids = find_game_pids();
+                std::string last_err;
                 for (int pid : pids) {
                     ProcessMem candidate;
-                    if (candidate.connect(pid, err)) {
-                        mem.emplace(std::move(candidate));
-                        connected = true;
-                        break;
+                    std::string connect_err;
+                    if (!candidate.connect(pid, connect_err)) {
+                        last_err = "pid " + std::to_string(pid) + ": " + connect_err;
+                        continue;
                     }
+                    if (!il2cpp_metadata_ready(candidate)) {
+                        last_err = fmt("pid %d libil2cpp belum siap (base 0x%llX, "
+                                       "s_TypeInfoTable=0)",
+                                       pid, static_cast<unsigned long long>(candidate.base));
+                        continue;
+                    }
+                    mem.emplace(std::move(candidate));
+                    connected = true;
+                    break;
+                }
+                if (!connected && !pids.empty()) {
+                    err = last_err;
                 }
                 if (!connected && pids.empty()) {
                     auto now = FireClock::now();

@@ -19,7 +19,8 @@ ProcessMem::~ProcessMem() {
 
 ProcessMem::ProcessMem(ProcessMem &&other) noexcept
     : pid(other.pid), fd(other.fd), write_fd(other.write_fd), base(other.base),
-      lib_maps(std::move(other.lib_maps)), exec_ranges(std::move(other.exec_ranges)) {
+      lib_maps(std::move(other.lib_maps)), exec_ranges(std::move(other.exec_ranges)),
+      lib_bases(std::move(other.lib_bases)) {
     other.pid = 0;
     other.fd = -1;
     other.write_fd = -1;
@@ -35,6 +36,7 @@ ProcessMem &ProcessMem::operator=(ProcessMem &&other) noexcept {
         base = other.base;
         lib_maps = std::move(other.lib_maps);
         exec_ranges = std::move(other.exec_ranges);
+        lib_bases = std::move(other.lib_bases);
         other.pid = 0;
         other.fd = -1;
         other.write_fd = -1;
@@ -131,47 +133,118 @@ bool ProcessMem::connect(int target_pid, std::string &err) {
 
     pid = target_pid;
     fd = mem_fd;
-    lib_maps = std::move(lib_maps_found);
 
     uint64_t lowest = UINT64_MAX;
     uint64_t candidate_base = UINT64_MAX;
-    for (const auto &m : lib_maps) {
+    for (const auto &m : lib_maps_found) {
         lowest = std::min(lowest, m.start);
         candidate_base = std::min(candidate_base, m.start >= m.offset ? m.start - m.offset : 0);
     }
-    base = candidate_base;
-    for (const auto &m : lib_maps) {
-        if (m.exec) {
-            exec_ranges.emplace_back(m.start, m.end);
+
+    // Satu ELF bisa punya beberapa mapping (LOAD normal + segmen tambahan). Cari
+    // setiap salinan dari map file-offset 0 yang berisi ELF magic.
+    std::vector<uint64_t> bases;
+    for (const auto &m : lib_maps_found) {
+        if (m.offset != 0) {
+            continue;
+        }
+        uint32_t magic = 0;
+        if (read_u32(m.start, magic) && magic == ELF_MAGIC) {
+            bases.push_back(m.start);
         }
     }
-    if (exec_ranges.empty()) {
+    if (bases.empty()) {
+        uint32_t magic = 0;
+        if (read_u32(candidate_base, magic) && magic == ELF_MAGIC) {
+            bases.push_back(candidate_base);
+        } else if (read_u32(lowest, magic) && magic == ELF_MAGIC) {
+            bases.push_back(lowest);
+        }
+    }
+    if (bases.empty()) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "ELF magic tidak cocok di base 0x%llX",
+                      static_cast<unsigned long long>(candidate_base));
+        err = buf;
+        close_fd();
+        pid = 0;
+        return false;
+    }
+    std::sort(bases.begin(), bases.end());
+    bases.erase(std::unique(bases.begin(), bases.end()), bases.end());
+
+    auto base_ready = [&](uint64_t b) {
+        uint64_t table = 0;
+        return read_u64(b + RVA_IL2CPP_TYPE_INFO_TABLE, table) && is_user_ptr(table) &&
+               (table & 7) == 0;
+    };
+
+    auto groups = group_lib_instances(lib_maps_found, bases);
+    int chosen = -1;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        bool has_exec = false;
+        for (const auto &m : groups[i]) {
+            if (m.exec) {
+                has_exec = true;
+                break;
+            }
+        }
+        if (!has_exec) {
+            continue;
+        }
+        if (base_ready(bases[i])) {
+            chosen = static_cast<int>(i);
+            break;
+        }
+        if (chosen < 0) {
+            chosen = static_cast<int>(i);
+        }
+    }
+    if (chosen < 0) {
         err = "libil2cpp.so tidak punya segmen executable";
         close_fd();
         pid = 0;
         return false;
     }
 
-    uint32_t magic = 0;
-    if (!read_u32(base, magic)) {
-        magic = 0;
-    }
-    if (magic != ELF_MAGIC) {
-        uint32_t alt = 0;
-        if (read_u32(lowest, alt) && alt == ELF_MAGIC) {
-            base = lowest;
-        } else {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf),
-                          "ELF magic tidak cocok di base 0x%llX (0x%08X)",
-                          static_cast<unsigned long long>(base), magic);
-            err = buf;
-            close_fd();
-            pid = 0;
-            return false;
+    base = bases[static_cast<size_t>(chosen)];
+    lib_maps = std::move(groups[static_cast<size_t>(chosen)]);
+    for (const auto &m : lib_maps) {
+        if (m.exec) {
+            exec_ranges.emplace_back(m.start, m.end);
         }
     }
+    lib_bases = std::move(bases);
     return true;
+}
+
+std::vector<std::vector<MapRange>> group_lib_instances(
+    const std::vector<MapRange> &maps, const std::vector<uint64_t> &bases) {
+    std::vector<std::vector<MapRange>> groups(bases.size());
+    for (const auto &m : maps) {
+        size_t best = bases.size();
+        for (size_t i = 0; i < bases.size(); ++i) {
+            if (m.start < bases[i] || m.start - bases[i] >= 0x10000000ULL) {
+                continue;
+            }
+            if (best == bases.size() || bases[i] > bases[best]) {
+                best = i;
+            }
+        }
+        if (best < bases.size()) {
+            groups[best].push_back(m);
+        }
+    }
+    return groups;
+}
+
+bool il2cpp_metadata_ready(const ProcessMem &mem) {
+    if (mem.base < 0x1000) {
+        return false;
+    }
+    uint64_t table = 0;
+    return mem.read_u64(mem.base + RVA_IL2CPP_TYPE_INFO_TABLE, table) &&
+           is_user_ptr(table) && (table & 7) == 0;
 }
 
 bool ProcessMem::read(uint64_t addr, void *buf, size_t len) const {

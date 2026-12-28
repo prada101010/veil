@@ -435,6 +435,50 @@ bool call_method(const ProcessMem &mem, uint64_t rva, const std::vector<uint64_t
     return true;
 }
 
+static std::string readiness_summary(const ProcessMem &mem) {
+    auto u64_text = [&](uint64_t addr) -> std::string {
+        uint64_t value = 0;
+        if (!mem.read_u64(addr, value)) {
+            return "ERR";
+        }
+        return fmt("0x%llX", static_cast<unsigned long long>(value));
+    };
+    auto u32_text = [&](uint64_t addr) -> std::string {
+        uint32_t value = 0;
+        if (!mem.read_u32(addr, value)) {
+            return "ERR";
+        }
+        return fmt("0x%X", value);
+    };
+
+    std::string bases;
+    for (size_t i = 0; i < mem.lib_bases.size(); ++i) {
+        if (i) bases += ",";
+        bases += fmt("0x%llX", static_cast<unsigned long long>(mem.lib_bases[i]));
+    }
+    uint64_t table = 0;
+    bool table_ok = mem.read_u64(mem.base + RVA_IL2CPP_TYPE_INFO_TABLE, table);
+    uint64_t registration = 0;
+    bool reg_ok = mem.read_u64(mem.base + RVA_IL2CPP_METADATA_REGISTRATION, registration);
+    std::string type_count = "ERR";
+    if (reg_ok && is_user_ptr(registration)) {
+        type_count = u32_text(registration + 48);
+    }
+    uint8_t getter_guard = 0;
+    bool guard_ok = mem.read_u8(mem.base + RVA_GAMEFACADE_MAP_ID_GUARD, getter_guard);
+    return fmt("pid=%d base=0x%llX instances=%zu bases=[%s] maps=%zu exec=%zu "
+               "s_TypeInfoTable=%s%s registration=%s%s typeCount=%s initGuard=%s "
+               "usage0xA97B770=%s mapIdGuard=%s",
+               mem.pid, static_cast<unsigned long long>(mem.base), mem.lib_bases.size(),
+               bases.c_str(), mem.lib_maps.size(), mem.exec_ranges.size(),
+               table_ok ? "" : "!", u64_text(mem.base + RVA_IL2CPP_TYPE_INFO_TABLE),
+               reg_ok ? "" : "!", u64_text(mem.base + RVA_IL2CPP_METADATA_REGISTRATION),
+               type_count.c_str(),
+               u32_text(mem.base + RVA_IL2CPP_INIT_GUARD_COUNTER).c_str(),
+               u64_text(mem.base + RVA_IL2CPP_METADATA_USAGE_MAP_ID).c_str(),
+               guard_ok ? fmt("0x%02X", getter_guard).c_str() : "ERR");
+}
+
 bool resolve_static_fields(const ProcessMem &mem, StaticInfo &out, std::string &err) {
     struct StaticGetter {
         const char *label;
@@ -450,6 +494,12 @@ bool resolve_static_fields(const ProcessMem &mem, StaticInfo &out, std::string &
 
     std::map<uint64_t, std::set<std::string>> votes;
     std::vector<std::string> notes;
+    std::string ready_text = readiness_summary(mem);
+    if (!il2cpp_metadata_ready(mem)) {
+        err = "libil2cpp belum siap (" + ready_text + ")";
+        return false;
+    }
+    notes.push_back("siap: " + ready_text);
     bool dumped_error = false;
     for (const auto &getter : getters) {
         uint64_t addr = 0;

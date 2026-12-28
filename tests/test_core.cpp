@@ -359,6 +359,28 @@ void test_emulator() {
     CHECK(result.error.kind == EmuErrorKind::StepLimit);
 }
 
+void test_lib_instance_grouping() {
+    const std::vector<MapRange> maps = {
+        {0x10000000, 0x10010000, 0, false},
+        {0x13089000, 0x1a16f000, 0x3085000, true},
+        {0x1af20000, 0x1af24000, 0xacc8000, true},
+        {0x20000000, 0x20010000, 0, false},
+        {0x23089000, 0x2a16f000, 0x3085000, true},
+        {0x2af20000, 0x2af24000, 0xacc8000, true},
+    };
+    auto groups = group_lib_instances(maps, {0x10000000, 0x20000000});
+    CHECK(groups.size() == 2);
+    CHECK(groups[0].size() == 3);
+    CHECK(groups[1].size() == 3);
+    if (groups[0].size() == 3) {
+        CHECK(groups[0][2].start == 0x1af20000);
+        CHECK(groups[0][2].offset == 0xacc8000);
+    }
+    if (groups[1].size() == 3) {
+        CHECK(groups[1][2].start == 0x2af20000);
+    }
+}
+
 void test_transform_hierarchy() {
     FakeMem mem;
     const uint64_t root = 0x3000;
@@ -653,6 +675,7 @@ void test_fire_tracker() {
 
 int main() {
     test_emulator();
+    test_lib_instance_grouping();
     test_transform_hierarchy();
     test_projection();
     test_il2cpp_string();

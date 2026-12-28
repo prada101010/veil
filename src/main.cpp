@@ -97,15 +97,27 @@ ConnectOutcome connect_only(const Config &cfg) {
         return out;
     }
     std::string last_err;
+    std::optional<ProcessMem> fallback;
     for (int pid : pids) {
         ProcessMem candidate;
         std::string err;
-        if (candidate.connect(pid, err)) {
+        if (!candidate.connect(pid, err)) {
+            last_err = "pid " + std::to_string(pid) + ": " + err;
+            continue;
+        }
+        if (il2cpp_metadata_ready(candidate)) {
             out.kind = ConnectKind::Connected;
             out.mem = std::move(candidate);
             return out;
         }
-        last_err = "pid " + std::to_string(pid) + ": " + err;
+        if (!fallback) {
+            fallback.emplace(std::move(candidate));
+        }
+    }
+    if (fallback) {
+        out.kind = ConnectKind::Connected;
+        out.mem = std::move(*fallback);
+        return out;
     }
     out.kind = ConnectKind::Error;
     out.err = last_err;
