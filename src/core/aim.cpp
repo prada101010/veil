@@ -113,6 +113,10 @@ void FireTracker::reset() {
     last_delta_ = FireDelta{};
 }
 
+bool aim_entity_eligible(const EspEntity &entity) {
+    return entity.visible && !entity.knocked && !entity.in_stealth;
+}
+
 std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReader &reader,
                                            const std::vector<EspEntity> &entities,
                                            const Vec3 &origin, const Quat &aim, float fov_deg,
@@ -130,9 +134,9 @@ std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReade
 
     std::optional<AimTarget> best;
     for (const auto &entity : entities) {
-        // Fail-closed: team check sudah dilakukan saat koleksi; visible check
-        // dan ignore knock selalu aktif tanpa mengikuti toggle menu.
-        if (!entity.visible || entity.knocked) {
+        // Fail-closed: team check sudah dilakukan saat koleksi; visible check,
+        // ignore knock, dan ignore stealth Morse selalu aktif.
+        if (!aim_entity_eligible(entity)) {
             continue;
         }
         auto check = player_hit_part_position(mem, reader, entity.player, part, entity.root,

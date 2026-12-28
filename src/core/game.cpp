@@ -16,8 +16,6 @@ namespace esp {
 
 namespace {
 
-constexpr uint64_t OFF_ARRAY_DATA = 0x20;
-constexpr uint64_t OFF_ARRAY_LENGTH = 0x18;
 constexpr uint64_t OFF_LIST_ITEMS = 0x10;
 constexpr uint64_t OFF_LIST_SIZE = 0x18;
 constexpr uint64_t OFF_HASHSET_SLOTS = 0x18;
@@ -48,6 +46,52 @@ std::string fmt(const char *format, ...) {
     }
     va_end(args);
     return out;
+}
+
+std::optional<uint8_t> mem_u8(const Memory &mem, uint64_t addr) {
+    uint8_t v = 0;
+    if (!mem.read(addr, &v, sizeof(v))) {
+        return std::nullopt;
+    }
+    return v;
+}
+
+std::optional<uint16_t> mem_u16(const Memory &mem, uint64_t addr) {
+    uint8_t b[2]{};
+    if (!mem.read(addr, b, sizeof(b))) {
+        return std::nullopt;
+    }
+    return static_cast<uint16_t>(static_cast<uint16_t>(b[0]) |
+                                 (static_cast<uint16_t>(b[1]) << 8));
+}
+
+std::optional<uint32_t> mem_u32(const Memory &mem, uint64_t addr) {
+    uint8_t b[4]{};
+    if (!mem.read(addr, b, sizeof(b))) {
+        return std::nullopt;
+    }
+    return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+           (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+}
+
+std::optional<int32_t> mem_i32(const Memory &mem, uint64_t addr) {
+    auto v = mem_u32(mem, addr);
+    if (!v) {
+        return std::nullopt;
+    }
+    return static_cast<int32_t>(*v);
+}
+
+std::optional<uint64_t> mem_u64(const Memory &mem, uint64_t addr) {
+    uint8_t b[8]{};
+    if (!mem.read(addr, b, sizeof(b))) {
+        return std::nullopt;
+    }
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(b[i]) << (i * 8);
+    }
+    return v;
 }
 
 std::optional<bool> emu_bool(const ProcessMem &mem, uint64_t rva, uint64_t player,
@@ -81,7 +125,7 @@ std::optional<size_t> bounded_count(int32_t size, uint64_t array_len) {
     return static_cast<size_t>(std::min<uint64_t>(std::min(s, len), MAX_COLLECTION_ENTRIES));
 }
 
-void push_unique_player(const ProcessMem &mem, std::vector<uint64_t> &out, uint64_t player) {
+void push_unique_player(const Memory &mem, std::vector<uint64_t> &out, uint64_t player) {
     if (!player_is_plausible(mem, player)) {
         return;
     }
@@ -90,91 +134,90 @@ void push_unique_player(const ProcessMem &mem, std::vector<uint64_t> &out, uint6
     }
 }
 
-void collect_list(const ProcessMem &mem, uint64_t list, const std::string &label,
+void collect_list(const Memory &mem, uint64_t list, const std::string &label,
                   std::vector<uint64_t> &out, std::vector<std::string> &notes) {
     if (!is_user_ptr(list)) {
         notes.push_back(label + ": pointer list invalid");
         return;
     }
-    uint64_t items = 0;
-    int32_t size = 0;
-    if (!mem.read_u64(list + OFF_LIST_ITEMS, items)) {
+    auto items = mem_u64(mem, list + OFF_LIST_ITEMS);
+    auto size = mem_i32(mem, list + OFF_LIST_SIZE);
+    if (!items) {
         notes.push_back(label + ": gagal baca _items");
         return;
     }
-    if (!mem.read_i32(list + OFF_LIST_SIZE, size)) {
+    if (!size) {
         notes.push_back(label + ": gagal baca _size");
         return;
     }
-    if (!is_user_ptr(items)) {
-        if (size > 0) {
-            notes.push_back(fmt("%s: _items invalid (size=%d)", label.c_str(), size));
+    if (!is_user_ptr(*items)) {
+        if (*size > 0) {
+            notes.push_back(fmt("%s: _items invalid (size=%d)", label.c_str(), *size));
         }
         return;
     }
-    uint64_t array_len = 0;
-    if (!mem.read_u64(items + OFF_ARRAY_LENGTH, array_len)) {
+    auto array_len = mem_i32(mem, *items + OFF_ARRAY_LENGTH);
+    if (!array_len) {
         notes.push_back(label + ": gagal baca array length");
         return;
     }
-    auto n = bounded_count(size, array_len);
+    auto n = bounded_count(*size, *array_len > 0 ? static_cast<uint64_t>(*array_len) : 0);
     if (!n) {
-        notes.push_back(fmt("%s: kosong/ukuran invalid (size=%d len=%llu)", label.c_str(), size,
-                            static_cast<unsigned long long>(array_len)));
+        notes.push_back(fmt("%s: kosong/ukuran invalid (size=%d len=%d)", label.c_str(), *size,
+                            *array_len));
         return;
     }
     size_t before = out.size();
     size_t read_count = 0;
     for (size_t i = 0; i < *n; ++i) {
-        uint64_t ptr = 0;
-        if (!mem.read_u64(items + OFF_ARRAY_DATA + static_cast<uint64_t>(i) * 8, ptr)) {
+        auto ptr = mem_u64(mem, *items + OFF_ARRAY_DATA + static_cast<uint64_t>(i) * 8);
+        if (!ptr) {
             break;
         }
         ++read_count;
-        push_unique_player(mem, out, ptr);
+        push_unique_player(mem, out, *ptr);
     }
-    notes.push_back(fmt("%s: size=%d len=%llu read=%zu +%zu", label.c_str(), size,
-                        static_cast<unsigned long long>(array_len), read_count,
-                        out.size() - before));
+    notes.push_back(fmt("%s: size=%d len=%d read=%zu +%zu", label.c_str(), *size, *array_len,
+                        read_count, out.size() - before));
 }
 
-void collect_hashset(const ProcessMem &mem, uint64_t set, const std::string &label,
+void collect_hashset(const Memory &mem, uint64_t set, const std::string &label,
                      std::vector<uint64_t> &out, std::vector<std::string> &notes) {
     if (!is_user_ptr(set)) {
         notes.push_back(label + ": pointer hashset invalid");
         return;
     }
-    uint64_t slots = 0;
-    int32_t count = 0;
-    int32_t last_index = 0;
-    if (!mem.read_u64(set + OFF_HASHSET_SLOTS, slots)) {
+    auto slots = mem_u64(mem, set + OFF_HASHSET_SLOTS);
+    auto count = mem_i32(mem, set + OFF_HASHSET_COUNT);
+    auto last_index = mem_i32(mem, set + OFF_HASHSET_LAST_INDEX);
+    if (!slots) {
         notes.push_back(label + ": gagal baca _slots");
         return;
     }
-    if (!mem.read_i32(set + OFF_HASHSET_COUNT, count)) {
+    if (!count) {
         notes.push_back(label + ": gagal baca _count");
         return;
     }
-    if (!mem.read_i32(set + OFF_HASHSET_LAST_INDEX, last_index)) {
+    if (!last_index) {
         notes.push_back(label + ": gagal baca _lastIndex");
         return;
     }
-    if (count <= 0 || last_index < 0) {
-        notes.push_back(fmt("%s: count=%d lastIndex=%d", label.c_str(), count, last_index));
+    if (*count <= 0 || *last_index < 0) {
+        notes.push_back(fmt("%s: count=%d lastIndex=%d", label.c_str(), *count, *last_index));
         return;
     }
-    if (!is_user_ptr(slots)) {
+    if (!is_user_ptr(*slots)) {
         notes.push_back(label + ": _slots invalid");
         return;
     }
-    uint64_t array_len = 0;
-    if (!mem.read_u64(slots + OFF_ARRAY_LENGTH, array_len)) {
+    auto array_len = mem_i32(mem, *slots + OFF_ARRAY_LENGTH);
+    if (!array_len) {
         notes.push_back(label + ": gagal baca slots length");
         return;
     }
-    int64_t last_plus_one = static_cast<int64_t>(last_index) + 1;
+    int64_t last_plus_one = static_cast<int64_t>(*last_index) + 1;
     int32_t bounded_size = last_plus_one > INT32_MAX ? INT32_MAX : static_cast<int32_t>(last_plus_one);
-    auto n = bounded_count(bounded_size, array_len);
+    auto n = bounded_count(bounded_size, *array_len > 0 ? static_cast<uint64_t>(*array_len) : 0);
     if (!n) {
         notes.push_back(label + ": ukuran slots invalid");
         return;
@@ -182,31 +225,84 @@ void collect_hashset(const ProcessMem &mem, uint64_t set, const std::string &lab
     size_t before = out.size();
     size_t read_count = 0;
     for (size_t i = 0; i < *n; ++i) {
-        uint64_t addr = slots + OFF_ARRAY_DATA +
+        uint64_t addr = *slots + OFF_ARRAY_DATA +
                         static_cast<uint64_t>(i) * HASHSET_SLOT_STRIDE + HASHSET_SLOT_VALUE;
-        uint64_t ptr = 0;
-        if (!mem.read_u64(addr, ptr)) {
+        auto ptr = mem_u64(mem, addr);
+        if (!ptr) {
             break;
         }
         ++read_count;
-        push_unique_player(mem, out, ptr);
+        push_unique_player(mem, out, *ptr);
     }
-    notes.push_back(fmt("%s: count=%d lastIndex=%d len=%llu read=%zu +%zu", label.c_str(), count,
-                        last_index, static_cast<unsigned long long>(array_len), read_count,
-                        out.size() - before));
+    notes.push_back(fmt("%s: count=%d lastIndex=%d len=%d read=%zu +%zu", label.c_str(), *count,
+                        *last_index, *array_len, read_count, out.size() - before));
 }
 
-std::optional<BitArrayBool> read_bitarray_bool(const ProcessMem &mem, uint64_t field_addr) {
-    uint64_t ptr = 0;
-    if (!mem.read_u64(field_addr, ptr) || !is_user_ptr(ptr)) {
+void collect_dictionary(const Memory &mem, uint64_t dict, const std::string &label,
+                        uint64_t entry_stride, uint64_t value_offset,
+                        std::vector<uint64_t> &out, std::vector<std::string> &notes) {
+    if (!is_user_ptr(dict)) {
+        notes.push_back(label + ": pointer dictionary invalid");
+        return;
+    }
+    auto entries = mem_u64(mem, dict + OFF_DICT_ENTRIES);
+    auto count = mem_i32(mem, dict + OFF_DICT_COUNT);
+    if (!entries || !count) {
+        notes.push_back(label + ": gagal baca _entries/_count");
+        return;
+    }
+    if (*count <= 0 || !is_user_ptr(*entries)) {
+        notes.push_back(fmt("%s: count=%d entries=0x%llX", label.c_str(), *count,
+                            static_cast<unsigned long long>(*entries)));
+        return;
+    }
+    auto array_len = mem_i32(mem, *entries + OFF_ARRAY_LENGTH);
+    if (!array_len) {
+        notes.push_back(label + ": gagal baca entries length");
+        return;
+    }
+    auto n = bounded_count(*count, *array_len > 0 ? static_cast<uint64_t>(*array_len) : 0);
+    if (!n) {
+        notes.push_back(fmt("%s: ukuran entries invalid (count=%d len=%d)", label.c_str(),
+                            *count, *array_len));
+        return;
+    }
+    size_t before = out.size();
+    size_t read_count = 0;
+    for (size_t i = 0; i < *n; ++i) {
+        uint64_t entry_addr =
+            *entries + OFF_ARRAY_DATA + static_cast<uint64_t>(i) * entry_stride;
+        auto hash = mem_i32(mem, entry_addr);
+        if (!hash) {
+            break;
+        }
+        ++read_count;
+        if (*hash < 0) {
+            continue; // free entry in Dictionary
+        }
+        auto ptr = mem_u64(mem, entry_addr + value_offset);
+        if (!ptr) {
+            break;
+        }
+        push_unique_player(mem, out, *ptr);
+    }
+    notes.push_back(fmt("%s: count=%d len=%d read=%zu +%zu", label.c_str(), *count, *array_len,
+                        read_count, out.size() - before));
+}
+
+std::optional<BitArrayBool> read_bitarray_bool(const Memory &mem, uint64_t field_addr) {
+    auto ptr = mem_u64(mem, field_addr);
+    if (!ptr || !is_user_ptr(*ptr)) {
         return std::nullopt;
     }
     BitArrayBool b;
-    uint8_t initial = 0;
-    if (!mem.read_u32(ptr + OFF_BITARRAY_VALUE, b.value)) return std::nullopt;
-    if (!mem.read_u8(ptr + OFF_BITARRAY_INITIAL, initial)) return std::nullopt;
-    if (!mem.read_u32(ptr + OFF_BITARRAY_MODE, b.mode)) return std::nullopt;
-    b.initial = initial != 0;
+    auto value = mem_u32(mem, *ptr + OFF_BITARRAY_VALUE);
+    auto initial = mem_u8(mem, *ptr + OFF_BITARRAY_INITIAL);
+    auto mode = mem_u32(mem, *ptr + OFF_BITARRAY_MODE);
+    if (!value || !initial || !mode) return std::nullopt;
+    b.value = *value;
+    b.initial = *initial != 0;
+    b.mode = *mode;
     return b;
 }
 
@@ -630,15 +726,28 @@ bool resolve_static_fields(const ProcessMem &mem, StaticInfo &out, std::string &
     return false;
 }
 
-bool player_is_plausible(const ProcessMem &mem, uint64_t player) {
+bool player_is_plausible(const Memory &mem, uint64_t player) {
     if (!is_user_ptr(player) || (player & 7) != 0) {
         return false;
     }
-    uint64_t transform = 0;
-    if (!mem.read_u64(player + OFF_CACHED_TRANSFORM, transform)) {
-        return false;
+    if (auto transform = mem_u64(mem, player + OFF_CACHED_TRANSFORM)) {
+        if (managed_to_native(mem, *transform)) {
+            return true;
+        }
     }
-    return managed_to_native(mem, transform).has_value();
+    for (uint64_t off : {OFF_ROOT_NODE_WRAPPER, OFF_HEAD_TF_NODE, OFF_HEAD_BONE_NODE}) {
+        if (auto wrapper = mem_u64(mem, player + off)) {
+            if (is_user_ptr(*wrapper)) {
+                return true;
+            }
+        }
+    }
+    if (auto plain = mem_u64(mem, player + OFF_PLAIN_ROOT_TRANSFORM)) {
+        if (managed_to_native(mem, *plain)) {
+            return true;
+        }
+    }
+    return mem_i32(mem, player + OFF_PLAYER_TEAM_INDEX).has_value();
 }
 
 bool resolve_state(const ProcessMem &mem, const StaticInfo &info,
@@ -692,47 +801,85 @@ bool resolve_state(const ProcessMem &mem, const StaticInfo &info,
     return true;
 }
 
-PlayerCandidates scan_players(const ProcessMem &mem, uint64_t match_ctx) {
+PlayerCandidates scan_players(const Memory &mem, uint64_t match_ctx) {
     PlayerCandidates out;
+    const std::pair<uint64_t, const char *> dicts[6] = {
+        {OFF_MATCH_DICT_A, "dict@0x128"},
+        {OFF_MATCH_DICT_B, "dict@0x130"},
+        {OFF_MATCH_DICT_C, "dict@0x140"},
+        {OFF_MATCH_DICT_D, "dict@0x150"},
+        {OFF_MATCH_DICT_E, "dict@0x5E8"},
+        {OFF_MATCH_DICT_F, "dict@0x5F0"},
+    };
+    for (const auto &entry : dicts) {
+        auto ptr = mem_u64(mem, match_ctx + entry.first);
+        if (!ptr) {
+            out.notes.push_back(std::string(entry.second) + ": gagal baca pointer");
+        } else if (*ptr == 0) {
+            out.notes.push_back(std::string(entry.second) + ": null");
+        } else {
+            collect_dictionary(mem, *ptr, entry.second, DICT_PLAYER_ENTRY_STRIDE,
+                               DICT_PLAYER_VALUE_OFFSET, out.players, out.notes);
+        }
+    }
+    auto byte_dict = mem_u64(mem, match_ctx + OFF_MATCH_DICT_BYTE);
+    if (!byte_dict) {
+        out.notes.push_back("dictByte@0x148: gagal baca pointer");
+    } else if (*byte_dict == 0) {
+        out.notes.push_back("dictByte@0x148: null");
+    } else {
+        collect_dictionary(mem, *byte_dict, "dictByte@0x148", DICT_BYTE_PLAYER_ENTRY_STRIDE,
+                           DICT_BYTE_PLAYER_VALUE_OFFSET, out.players, out.notes);
+    }
     const std::pair<uint64_t, const char *> lists[3] = {
         {OFF_MATCH_LIST_A, "list@0x158"},
         {OFF_MATCH_LIST_B, "list@0x160"},
         {OFF_MATCH_LIST_C, "list@0x580"},
     };
     for (const auto &entry : lists) {
-        uint64_t ptr = 0;
-        if (!mem.read_u64(match_ctx + entry.first, ptr)) {
+        auto ptr = mem_u64(mem, match_ctx + entry.first);
+        if (!ptr) {
             out.notes.push_back(std::string(entry.second) + ": gagal baca pointer");
-        } else if (ptr == 0) {
+        } else if (*ptr == 0) {
             out.notes.push_back(std::string(entry.second) + ": null");
         } else {
-            collect_list(mem, ptr, entry.second, out.players, out.notes);
+            collect_list(mem, *ptr, entry.second, out.players, out.notes);
         }
     }
-    uint64_t hashset = 0;
-    if (!mem.read_u64(match_ctx + OFF_MATCH_HASHSET, hashset)) {
+    auto hashset = mem_u64(mem, match_ctx + OFF_MATCH_HASHSET);
+    if (!hashset) {
         out.notes.push_back("hashset@0x668: gagal baca pointer");
-    } else if (hashset == 0) {
+    } else if (*hashset == 0) {
         out.notes.push_back("hashset@0x668: null");
     } else {
-        collect_hashset(mem, hashset, "hashset@0x668", out.players, out.notes);
+        collect_hashset(mem, *hashset, "hashset@0x668", out.players, out.notes);
     }
-    uint64_t single = 0;
-    if (!mem.read_u64(match_ctx + OFF_MATCH_PLAYER, single)) {
+    auto single = mem_u64(mem, match_ctx + OFF_MATCH_PLAYER);
+    if (!single) {
         out.notes.push_back("player@0x680: gagal baca pointer");
-    } else if (single == 0) {
+    } else if (*single == 0) {
         out.notes.push_back("player@0x680: null");
     } else {
         size_t before = out.players.size();
-        push_unique_player(mem, out.players, single);
+        push_unique_player(mem, out.players, *single);
         out.notes.push_back(fmt("player@0x680: ptr=0x%llX +%zu",
-                                static_cast<unsigned long long>(single),
+                                static_cast<unsigned long long>(*single),
                                 out.players.size() - before));
     }
     return out;
 }
 
+std::optional<int32_t> read_player_team_field(const Memory &mem, uint64_t player) {
+    if (!is_user_ptr(player)) {
+        return std::nullopt;
+    }
+    return mem_i32(mem, player + OFF_PLAYER_TEAM_INDEX);
+}
+
 std::optional<int32_t> player_team(const ProcessMem &mem, uint64_t player, std::string *err) {
+    if (auto direct = read_player_team_field(mem, player)) {
+        return direct;
+    }
     EmuOutcome out;
     std::string local_err;
     if (!call_method(mem, RVA_GET_TEAM_INDEX, {player}, MAX_PLAYER_METHOD_STEPS, out, &local_err)) {
@@ -792,56 +939,106 @@ std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, u
     return std::nullopt;
 }
 
-VisibilityCheck player_visibility(const ProcessMem &mem, uint64_t player) {
+VisibilityCheck read_player_visibility_fields(const Memory &mem, uint64_t player) {
     VisibilityCheck check;
-    EmuOutcome out;
-    std::string err;
-    if (call_method(mem, RVA_IS_VISIBLE, {player}, MAX_PLAYER_METHOD_STEPS, out, &err)) {
-        check.method = (out.x0 & 0xFF) != 0;
+    if (!is_user_ptr(player)) {
+        return check;
     }
     check.arrays[0] = read_bitarray_bool(mem, player + OFF_VISIBLE_ARRAY_A);
     check.arrays[1] = read_bitarray_bool(mem, player + OFF_VISIBLE_ARRAY_B);
     check.arrays[2] = read_bitarray_bool(mem, player + OFF_VISIBLE_ARRAY_C);
-    if (check.method) {
+    return check;
+}
+
+VisibilityCheck player_visibility(const ProcessMem &mem, uint64_t player) {
+    VisibilityCheck check = read_player_visibility_fields(mem, player);
+    const char *names[3] = {"BCPEOONICPE@0xB68", "IsVisible@0xB78", "EGILDDMCLFE@0x11D8"};
+    // IsVisible langsung membaca helper BitArrayBoolean di +0xB78.
+    for (int index : {1, 0, 2}) {
+        if (!check.arrays[index]) {
+            continue;
+        }
+        if (auto value = check.arrays[index]->eval()) {
+            if (index == 1) {
+                check.method = value;
+            }
+            check.source = names[index];
+            check.visible = value;
+            return check;
+        }
+    }
+    EmuOutcome out;
+    std::string err;
+    if (call_method(mem, RVA_IS_VISIBLE, {player}, MAX_PLAYER_METHOD_STEPS, out, &err)) {
+        check.method = (out.x0 & 0xFF) != 0;
         check.source = "IsVisible";
         check.visible = check.method;
         return check;
-    }
-    const char *names[3] = {"BCPEOONICPE@0xB68", "PIFFEEMFDCA@0xB78", "EGILDDMCLFE@0x11D8"};
-    for (int i = 0; i < 3; ++i) {
-        if (check.arrays[i]) {
-            auto value = check.arrays[i]->eval();
-            if (value) {
-                check.source = names[i];
-                check.visible = value;
-                return check;
-            }
-        }
     }
     check.source = "unavailable";
     return check;
 }
 
-LifeCheck player_life(const ProcessMem &mem, uint64_t player) {
-    LifeCheck life;
-    life.really_dead = emu_bool(mem, RVA_GET_IS_REALLY_DEAD, player, life.notes);
-    life.is_dead = emu_bool(mem, RVA_GET_IS_DEAD, player, life.notes);
-    life.cur_hp = emu_i32(mem, RVA_GET_CUR_HP, player, life.notes);
-    life.max_hp = emu_i32(mem, RVA_GET_MAX_HP, player, life.notes);
-    life.knock_down_from_pri =
-        emu_bool(mem, RVA_GET_IS_KNOCK_DOWN_FROM_PRI, player, life.notes);
+namespace {
 
-    uint8_t b = 0;
-    if (mem.read_u8(player + OFF_IS_FROZEN_KNOCK_DOWN, b)) {
-        life.frozen_knock_down = b != 0;
+std::optional<uint64_t> pri_value_addr(const Memory &mem, uint64_t player, uint32_t var_id) {
+    if (!is_user_ptr(player)) {
+        return std::nullopt;
     }
-    if (mem.read_u8(player + OFF_IS_KNOCKED_DOWN_BLEED, b)) {
-        life.knocked_down_bleed = b != 0;
+    auto pool = mem_u64(mem, player + OFF_PLAYER_PRI_DATA_POOL);
+    if (!pool || !is_user_ptr(*pool)) {
+        return std::nullopt;
     }
-    if (mem.read_u8(player + OFF_IS_KNOCK_DOWN_BLEEDING_FROM_GS, b)) {
-        life.knock_down_bleeding_from_gs = b != 0;
+    auto max_count = mem_i32(mem, *pool + OFF_PRI_MAX_VAR_COUNT);
+    if (!max_count) {
+        return std::nullopt;
     }
+    auto datas = mem_u64(mem, *pool + OFF_PRI_DATAS);
+    if (!datas || !is_user_ptr(*datas)) {
+        return std::nullopt;
+    }
+    auto datas_len = mem_i32(mem, *datas + OFF_ARRAY_LENGTH);
+    if (!datas_len) {
+        return std::nullopt;
+    }
+    if (*max_count <= 0 || *datas_len <= 0 || var_id >= static_cast<uint32_t>(*max_count) ||
+        var_id >= static_cast<uint32_t>(*datas_len)) {
+        return 0;
+    }
+    auto elem = mem_u64(mem, *datas + OFF_ARRAY_DATA + static_cast<uint64_t>(var_id) * 8);
+    if (!elem || !is_user_ptr(*elem)) {
+        return 0;
+    }
+    return *elem + OFF_PRI_DATA_VALUE;
+}
 
+std::optional<uint16_t> read_pri_u16(const Memory &mem, uint64_t player, uint32_t var_id) {
+    auto addr = pri_value_addr(mem, player, var_id);
+    if (!addr) {
+        return std::nullopt;
+    }
+    if (*addr == 0) {
+        return 0;
+    }
+    return mem_u16(mem, *addr);
+}
+
+std::optional<bool> read_pri_bool(const Memory &mem, uint64_t player, uint32_t var_id) {
+    auto addr = pri_value_addr(mem, player, var_id);
+    if (!addr) {
+        return std::nullopt;
+    }
+    if (*addr == 0) {
+        return false;
+    }
+    auto value = mem_u8(mem, *addr);
+    if (!value) {
+        return std::nullopt;
+    }
+    return *value != 0;
+}
+
+void finalize_life(LifeCheck &life) {
     bool any_life_signal = false;
     bool definitely_not_alive = false;
     if (life.really_dead) {
@@ -856,7 +1053,12 @@ LifeCheck player_life(const ProcessMem &mem, uint64_t player) {
         any_life_signal = true;
         definitely_not_alive = definitely_not_alive || *life.cur_hp <= 0;
     }
-    life.knocked = life.knock_down_from_pri.value_or(false) ||
+    // Dead with pending revive is the downed state: aim must ignore it and ESP
+    // should show it as knocked rather than alive.
+    const bool pending_revive = life.is_dead.value_or(false) &&
+                                life.really_dead.has_value() && !*life.really_dead;
+    life.knocked = pending_revive ||
+                   life.knock_down_from_pri.value_or(false) ||
                    life.frozen_knock_down.value_or(false) ||
                    life.knocked_down_bleed.value_or(false) ||
                    life.knock_down_bleeding_from_gs.value_or(false);
@@ -864,13 +1066,187 @@ LifeCheck player_life(const ProcessMem &mem, uint64_t player) {
         life.alive = false;
     } else if (any_life_signal) {
         life.alive = true;
+    } else {
+        life.alive.reset();
     }
+}
+
+} // namespace
+
+LifeCheck read_player_life_fields(const Memory &mem, uint64_t player) {
+    LifeCheck life;
+    if (!is_user_ptr(player)) {
+        return life;
+    }
+    auto is_dead = mem_u8(mem, player + OFF_PLAYER_IS_DEAD);
+    auto pending_revive = mem_u8(mem, player + OFF_PLAYER_IS_PENDING_REVIVE);
+    if (is_dead) {
+        bool dead = *is_dead != 0;
+        life.is_dead = dead;
+        if (!dead) {
+            life.really_dead = false;
+        } else if (pending_revive) {
+            life.really_dead = *pending_revive == 0;
+        }
+    }
+    auto cur_hp = read_pri_u16(mem, player, PRI_VAR_CUR_HP);
+    if (cur_hp) {
+        life.cur_hp = static_cast<int32_t>(*cur_hp);
+    }
+    auto max_hp = read_pri_u16(mem, player, PRI_VAR_MAX_HP);
+    if (max_hp) {
+        life.max_hp = static_cast<int32_t>(*max_hp);
+    }
+    life.knock_down_from_pri = read_pri_bool(mem, player, PRI_VAR_IS_KNOCK_DOWN_FROM_PRI);
+
+    if (auto b = mem_u8(mem, player + OFF_IS_FROZEN_KNOCK_DOWN)) {
+        life.frozen_knock_down = *b != 0;
+    }
+    if (auto b = mem_u8(mem, player + OFF_IS_KNOCKED_DOWN_BLEED)) {
+        life.knocked_down_bleed = *b != 0;
+    }
+    if (auto b = mem_u8(mem, player + OFF_IS_KNOCK_DOWN_BLEEDING_FROM_GS)) {
+        life.knock_down_bleeding_from_gs = *b != 0;
+    }
+    finalize_life(life);
     return life;
+}
+
+LifeCheck player_life(const ProcessMem &mem, uint64_t player) {
+    LifeCheck life = read_player_life_fields(mem, player);
+    if (!life.really_dead) {
+        if (auto v = emu_bool(mem, RVA_GET_IS_REALLY_DEAD, player, life.notes)) {
+            life.really_dead = v;
+        }
+    }
+    if (!life.is_dead) {
+        if (auto v = emu_bool(mem, RVA_GET_IS_DEAD, player, life.notes)) {
+            life.is_dead = v;
+        }
+    }
+    if (!life.cur_hp) {
+        if (auto v = emu_i32(mem, RVA_GET_CUR_HP, player, life.notes)) {
+            life.cur_hp = static_cast<int32_t>(static_cast<uint32_t>(*v) & 0xFFFFu);
+        }
+    }
+    if (!life.max_hp) {
+        if (auto v = emu_i32(mem, RVA_GET_MAX_HP, player, life.notes)) {
+            life.max_hp = static_cast<int32_t>(static_cast<uint32_t>(*v) & 0xFFFFu);
+        }
+    }
+    if (!life.knock_down_from_pri) {
+        if (auto v = emu_bool(mem, RVA_GET_IS_KNOCK_DOWN_FROM_PRI, player, life.notes)) {
+            life.knock_down_from_pri = v;
+        }
+    }
+    finalize_life(life);
+    return life;
+}
+
+SkillState read_player_skill_state(const Memory &mem, uint64_t player) {
+    SkillState state;
+    if (!is_user_ptr(player)) {
+        return state;
+    }
+    if (auto transform = mem_i32(mem, player + OFF_PLAYER_SKILL_TRANSFORM)) {
+        state.transform = *transform;
+        state.in_skill_transform = *transform != 0;
+        state.in_invincible_transform = *transform == 5;
+    }
+    if (auto camouflage = mem_u8(mem, player + OFF_PLAYER_WEARING_CAMOUFLAGE)) {
+        state.camouflaged = *camouflage != 0;
+        state.wearing_camouflage = *camouflage != 0;
+    }
+    if (auto dict = mem_u64(mem, player + OFF_PLAYER_STEALTH_DICT)) {
+        if (*dict == 0) {
+            state.stealth_count = 0;
+            state.in_stealth = false;
+        } else if (is_user_ptr(*dict)) {
+            auto count = mem_i32(mem, *dict + OFF_DICT_COUNT);
+            auto free_count = mem_i32(mem, *dict + OFF_DICT_FREE_COUNT);
+            if (count && free_count && *count >= 0 && *free_count >= 0 &&
+                *free_count <= *count) {
+                state.stealth_count = *count - *free_count;
+                state.in_stealth = *state.stealth_count > 0;
+            }
+        }
+    }
+    return state;
+}
+
+SkillState player_skill_state(const ProcessMem &mem, uint64_t player) {
+    SkillState state = read_player_skill_state(mem, player);
+    std::vector<std::string> ignored_notes;
+    if (!state.transform) {
+        if (auto v = emu_bool(mem, RVA_IS_IN_INVINCIBLE_TRANSFORM, player, ignored_notes)) {
+            state.in_invincible_transform = *v;
+            if (*v) state.in_skill_transform = true;
+        }
+        if (auto v = emu_bool(mem, RVA_IS_IN_SKILL_TRANSFORM, player, ignored_notes)) {
+            state.in_skill_transform = state.in_skill_transform || *v;
+        }
+    }
+    if (!state.camouflaged) {
+        if (auto v = emu_bool(mem, RVA_IS_WEARING_CAMOUFLAGE, player, ignored_notes)) {
+            state.camouflaged = v;
+            state.wearing_camouflage = *v;
+        }
+    }
+    if (!state.stealth_count) {
+        bool known = false;
+        bool stealth = false;
+        if (auto v = emu_bool(mem, RVA_IS_REALLY_IN_STEALTH, player, ignored_notes)) {
+            known = true;
+            stealth = stealth || *v;
+        }
+        if (!stealth) {
+            if (auto v = emu_bool(mem, RVA_IS_IN_STEALTH, player, ignored_notes)) {
+                known = true;
+                stealth = stealth || *v;
+            }
+        }
+        if (known) {
+            state.in_stealth = stealth;
+            state.stealth_count = stealth ? 1 : 0;
+        }
+    }
+    return state;
 }
 
 std::optional<std::pair<Vec3, const char *>> player_root_position(const ProcessMem &mem,
                                                                   TransformReader &reader,
                                                                   uint64_t player) {
+    if (!is_user_ptr(player)) {
+        return std::nullopt;
+    }
+    auto try_managed = [&](uint64_t managed, const char *source)
+        -> std::optional<std::pair<Vec3, const char *>> {
+        auto native = managed_to_native(mem, managed);
+        if (!native) {
+            return std::nullopt;
+        }
+        auto pos = reader.world_position(mem, *native);
+        if (!pos || !pos->is_finite()) {
+            return std::nullopt;
+        }
+        return std::make_pair(*pos, source);
+    };
+
+    if (auto wrapper = mem_u64(mem, player + OFF_ROOT_NODE_WRAPPER)) {
+        if (is_user_ptr(*wrapper)) {
+            if (auto managed = mem_u64(mem, *wrapper + OFF_ITRANSFORM_NODE_TRANSFORM)) {
+                if (auto result = try_managed(*managed, "RootTF@0x748")) {
+                    return result;
+                }
+            }
+        }
+    }
+    if (auto plain = mem_u64(mem, player + OFF_PLAIN_ROOT_TRANSFORM)) {
+        if (auto result = try_managed(*plain, "RootTransform@0x780")) {
+            return result;
+        }
+    }
+
     const std::pair<const char *, uint64_t> getters[2] = {
         {"RootTF", RVA_ROOT_TF},
         {"get_RootTransform", RVA_GET_ROOT_TRANSFORM},
@@ -880,33 +1256,73 @@ std::optional<std::pair<Vec3, const char *>> player_root_position(const ProcessM
         if (!call_method(mem, getter.second, {player}, MAX_PLAYER_METHOD_STEPS, out)) {
             continue;
         }
-        auto native = managed_to_native(mem, out.x0);
-        if (!native) {
-            continue;
-        }
-        auto pos = reader.world_position(mem, *native);
-        if (pos && pos->is_finite()) {
-            return std::make_pair(*pos, getter.first);
+        if (auto result = try_managed(out.x0, getter.first)) {
+            return result;
         }
     }
-    uint64_t managed = 0;
-    if (!mem.read_u64(player + OFF_CACHED_TRANSFORM, managed)) {
-        return std::nullopt;
+    if (auto managed = mem_u64(mem, player + OFF_CACHED_TRANSFORM)) {
+        if (auto result = try_managed(*managed, "m_CachedTransform@0x58")) {
+            return result;
+        }
     }
-    auto native = managed_to_native(mem, managed);
-    if (!native) {
-        return std::nullopt;
-    }
-    auto pos = reader.world_position(mem, *native);
-    if (!pos || !pos->is_finite()) {
-        return std::nullopt;
-    }
-    return std::make_pair(*pos, "m_CachedTransform@0x58");
+    return std::nullopt;
 }
 
 HeadCheck player_head_position(const ProcessMem &mem, TransformReader &reader, uint64_t player,
                                const std::optional<Vec3> &root) {
     HeadCheck check;
+    if (!is_user_ptr(player)) {
+        return check;
+    }
+    auto accept = [&](const Vec3 &pos, std::string source, std::optional<uint64_t> managed,
+                      std::optional<HeadHandle> handle, const char *label) -> bool {
+        if (!pos.is_finite()) {
+            return false;
+        }
+        if (root) {
+            float dist = pos.sub(*root).length();
+            if (dist > 5.0f) {
+                check.notes.push_back(fmt("%s: posisi terlalu jauh dari root (%.2f m)", label,
+                                          dist));
+                return false;
+            }
+        }
+        check.world = pos;
+        check.source = std::move(source);
+        check.managed_transform = managed;
+        check.handle = std::move(handle);
+        return true;
+    };
+    auto try_wrapper = [&](uint64_t field_offset, const char *label) -> bool {
+        auto wrapper = mem_u64(mem, player + field_offset);
+        if (!wrapper || !is_user_ptr(*wrapper)) {
+            return false;
+        }
+        auto managed = mem_u64(mem, *wrapper + OFF_ITRANSFORM_NODE_TRANSFORM);
+        if (!managed || !is_user_ptr(*managed)) {
+            return false;
+        }
+        auto native = managed_to_native(mem, *managed);
+        if (!native) {
+            return false;
+        }
+        auto pos = reader.world_position(mem, *native);
+        if (!pos) {
+            return false;
+        }
+        std::string source = fmt("%s@0x%llX", label,
+                                 static_cast<unsigned long long>(field_offset));
+        return accept(*pos, std::move(source), *managed,
+                      HeadHandle{HeadHandle::Kind::Managed, *managed}, label);
+    };
+
+    if (try_wrapper(OFF_HEAD_TF_NODE, "GetHeadTF")) {
+        return check;
+    }
+    if (try_wrapper(OFF_HEAD_BONE_NODE, "get_HeadBoneTransform")) {
+        return check;
+    }
+
     const std::pair<const char *, uint64_t> getters[2] = {
         {"GetHeadTF", RVA_GET_HEAD_TF},
         {"get_HeadBoneTransform", RVA_GET_HEAD_BONE_TRANSFORM},
@@ -928,23 +1344,12 @@ HeadCheck player_head_position(const ProcessMem &mem, TransformReader &reader, u
                                       static_cast<unsigned long long>(*native)));
             continue;
         }
-        if (!pos->is_finite()) {
-            continue;
+        std::string source = fmt("%s@0x%llX", getter.first,
+                                 static_cast<unsigned long long>(getter.second));
+        if (accept(*pos, std::move(source), *managed,
+                   HeadHandle{HeadHandle::Kind::Managed, *managed}, getter.first)) {
+            return check;
         }
-        if (root) {
-            float dist = pos->sub(*root).length();
-            if (dist > 5.0f) {
-                check.notes.push_back(fmt("%s: posisi terlalu jauh dari root (%.2f m)",
-                                          getter.first, dist));
-                continue;
-            }
-        }
-        check.world = *pos;
-        check.source = fmt("%s@0x%llX", getter.first,
-                           static_cast<unsigned long long>(getter.second));
-        check.managed_transform = *managed;
-        check.handle = HeadHandle{HeadHandle::Kind::Managed, *managed};
-        return check;
     }
 
     if (!root) {
@@ -954,15 +1359,18 @@ HeadCheck player_head_position(const ProcessMem &mem, TransformReader &reader, u
 
     std::vector<std::pair<uint64_t, Vec3>> candidates;
     for (uint64_t off : PLAYER_ITRANSFORM_NODE_OFFSETS) {
-        uint64_t wrapper = 0;
-        if (!mem.read_u64(player + off, wrapper) || !is_user_ptr(wrapper)) {
+        if (off == OFF_HEAD_TF_NODE || off == OFF_HEAD_BONE_NODE) {
             continue;
         }
-        uint64_t managed_transform = 0;
-        if (!mem.read_u64(wrapper + 0x10, managed_transform)) {
+        auto wrapper = mem_u64(mem, player + off);
+        if (!wrapper || !is_user_ptr(*wrapper)) {
             continue;
         }
-        auto native = managed_to_native(mem, managed_transform);
+        auto managed_transform = mem_u64(mem, *wrapper + OFF_ITRANSFORM_NODE_TRANSFORM);
+        if (!managed_transform) {
+            continue;
+        }
+        auto native = managed_to_native(mem, *managed_transform);
         if (!native) {
             continue;
         }
@@ -1429,15 +1837,16 @@ CameraMatrix resolve_camera(const ProcessMem &mem, const TransformReader &reader
     std::vector<std::pair<std::string, uint64_t>> candidates;
     EmuOutcome out;
     std::string emu_err;
-    if (call_method(mem, RVA_GET_GAME_CAMERA, {manager}, MAX_PLAYER_METHOD_STEPS, out)) {
-        candidates.emplace_back("get_GameCamera", out.x0);
-    }
+    // get_GameCamera hanya mengembalikan field manager+0x20; baca langsung dulu.
     uint64_t field_a = 0, field_b = 0;
     if (mem.read_u64(manager + OFF_CAMERA_FIELD_A, field_a)) {
         candidates.emplace_back("field@0x20", field_a);
     }
     if (mem.read_u64(manager + OFF_CAMERA_FIELD_B, field_b)) {
         candidates.emplace_back("field@0x28", field_b);
+    }
+    if (call_method(mem, RVA_GET_GAME_CAMERA, {manager}, MAX_PLAYER_METHOD_STEPS, out)) {
+        candidates.emplace_back("get_GameCamera", out.x0);
     }
 
     std::vector<uint64_t> tried;
@@ -1544,7 +1953,8 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
         }
 
         LifeCheck life = player_life(mem, player);
-        bool dead_getter = life.really_dead.value_or(false) || life.is_dead.value_or(false);
+        bool dead_getter =
+            life.really_dead ? *life.really_dead : life.is_dead.value_or(false);
         bool knocked = life.knocked;
         int32_t hp = 0;
         if (dead_getter) {
@@ -1559,9 +1969,9 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
             hp = std::max<int32_t>(0, life.cur_hp.value_or(0));
         } else if (!life.cur_hp) {
             col.life_unknown++;
-            vlog(fmt("[player] 0x%llX life? (CurHP tidak terbaca) -> skip",
+            vlog(fmt("[player] 0x%llX life? (CurHP tidak terbaca) -> tetap tampil",
                      static_cast<unsigned long long>(player)));
-            continue;
+            hp = 0;
         } else if (*life.cur_hp <= 0) {
             col.dead_or_knocked++;
             vlog(fmt("[player] 0x%llX dead (hp=%d) -> skip",
@@ -1582,6 +1992,7 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
         } else if (!*vis.visible) {
             col.invisible++;
         }
+        SkillState skill = player_skill_state(mem, player);
 
         std::string name_source;
         std::string weapon_source;
@@ -1620,15 +2031,23 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
         entity.max_hp = max_hp;
         entity.knocked = knocked;
         entity.visible = visible;
+        entity.in_skill_transform = skill.in_skill_transform;
+        entity.in_invincible_transform = skill.in_invincible_transform;
+        entity.wearing_camouflage = skill.wearing_camouflage;
+        entity.in_stealth = skill.in_stealth;
         entity.distance = distance;
         entity.head_handle = head.handle;
         col.entities.push_back(entity);
 
         vlog(fmt("[player] 0x%llX enemy=1 team_ok=1 hp=%d/%d knocked=%d vis=%d(%s) "
+                 "skill=%d invincible=%d camo=%d stealth=%d(%d) "
                  "name=\"%s\"(%s) weapon=\"%s\"(%s) root=(%.2f,%.2f,%.2f via %s) "
                  "head=(%.2f,%.2f,%.2f via %s) dist=%.2f",
                  static_cast<unsigned long long>(player), entity.hp, entity.max_hp,
                  knocked ? 1 : 0, visible ? 1 : 0, vis.source.c_str(),
+                 entity.in_skill_transform ? 1 : 0, entity.in_invincible_transform ? 1 : 0,
+                 entity.wearing_camouflage ? 1 : 0, entity.in_stealth ? 1 : 0,
+                 skill.stealth_count.value_or(-1),
                  entity.name.c_str(), name_source.c_str(), entity.weapon.c_str(),
                  weapon_source.c_str(), entity.root.x, entity.root.y, entity.root.z,
                  root->second, entity.head.x, entity.head.y, entity.head.z, head.source.c_str(),

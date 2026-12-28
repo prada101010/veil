@@ -15,6 +15,7 @@ struct EspOptions {
     std::atomic<bool> visible_only{false};
     std::atomic<bool> ignore_knockdown{true};
     std::atomic<bool> silent_aim{true};
+    std::atomic<bool> show_fov{false};
     std::atomic<float> aim_fov{60.0f};
     std::atomic<int> aim_part{0};
     std::atomic<bool> request_reset_guest{false};

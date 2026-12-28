@@ -18,6 +18,8 @@ struct ProjectedPoint {
 bool valid_view_proj(const float m[16]);
 bool project_world(const float m[16], const Vec3 &world, float screen_width, float screen_height,
                    ProjectedPoint &out);
+float fov_circle_radius(const float m[16], float screen_width, float screen_height,
+                        float fov_deg);
 
 struct CameraMatrix {
     bool valid = false;

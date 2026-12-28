@@ -67,9 +67,13 @@ struct AimTarget {
     std::optional<HeadHandle> handle;
 };
 
-// Memilih musuh terlihat (fail-closed), hidup, bukan tim, dan tidak knockdown
-// dengan sudut terkecil dari arah bidik saat ini pada hit part yang dipilih.
-// Team check, visible check, dan ignore knock selalu aktif untuk silent aim.
+// Spek silent aim: hanya musuh terlihat, tidak knockdown, dan bukan Morse stealth.
+bool aim_entity_eligible(const EspEntity &entity);
+
+// Memilih musuh terlihat (fail-closed), hidup, bukan tim, tidak knockdown,
+// dan tidak sedang stealth Morse dengan sudut terkecil dari arah bidik saat ini
+// pada hit part yang dipilih.
+// Team check, visible check, ignore knock, dan ignore Morse selalu aktif.
 std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReader &reader,
                                            const std::vector<EspEntity> &entities,
                                            const Vec3 &origin, const Quat &aim, float fov_deg,

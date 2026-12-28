@@ -36,11 +36,48 @@ constexpr uint64_t OFF_MATCH_GAME_CAMERA_MANAGER = 0xE0;
 constexpr uint64_t OFF_CAMERA_FIELD_A = 0x20;
 constexpr uint64_t OFF_CAMERA_FIELD_B = 0x28;
 constexpr uint64_t OFF_MATCH_LOCAL_PLAYER = 0xD8;
+constexpr uint64_t OFF_MATCH_DICT_A = 0x128;
+constexpr uint64_t OFF_MATCH_DICT_B = 0x130;
+constexpr uint64_t OFF_MATCH_DICT_C = 0x140;
+constexpr uint64_t OFF_MATCH_DICT_BYTE = 0x148;
+constexpr uint64_t OFF_MATCH_DICT_D = 0x150;
+constexpr uint64_t OFF_MATCH_DICT_E = 0x5E8;
+constexpr uint64_t OFF_MATCH_DICT_F = 0x5F0;
 constexpr uint64_t OFF_MATCH_LIST_A = 0x158;
 constexpr uint64_t OFF_MATCH_LIST_B = 0x160;
 constexpr uint64_t OFF_MATCH_LIST_C = 0x580;
 constexpr uint64_t OFF_MATCH_HASHSET = 0x668;
 constexpr uint64_t OFF_MATCH_PLAYER = 0x680;
+
+constexpr uint64_t OFF_PLAYER_TEAM_INDEX = 0x4A8;
+constexpr uint64_t OFF_PLAYER_IS_DEAD = 0x7C;
+constexpr uint64_t OFF_PLAYER_IS_PENDING_REVIVE = 0xB04;
+constexpr uint64_t OFF_PLAYER_PRI_DATA_POOL = 0x70;
+constexpr uint64_t OFF_PRI_DATAS = 0x10;
+constexpr uint64_t OFF_PRI_MAX_VAR_COUNT = 0x18;
+constexpr uint64_t OFF_PRI_DATA_VALUE = 0x18;
+constexpr uint32_t PRI_VAR_CUR_HP = 0;
+constexpr uint32_t PRI_VAR_MAX_HP = 1;
+constexpr uint32_t PRI_VAR_IS_KNOCK_DOWN_FROM_PRI = 0x109;
+
+constexpr uint64_t OFF_PLAYER_SKILL_TRANSFORM = 0x13F4;
+constexpr uint64_t OFF_PLAYER_WEARING_CAMOUFLAGE = 0xB60;
+constexpr uint64_t OFF_PLAYER_STEALTH_DICT = 0x2628;
+constexpr uint64_t OFF_DICT_ENTRIES = 0x18;
+constexpr uint64_t OFF_DICT_COUNT = 0x20;
+constexpr uint64_t OFF_DICT_FREE_COUNT = 0x28;
+constexpr uint64_t OFF_ARRAY_LENGTH = 0x18;
+constexpr uint64_t OFF_ARRAY_DATA = 0x20;
+constexpr uint64_t DICT_PLAYER_ENTRY_STRIDE = 0x28;
+constexpr uint64_t DICT_PLAYER_VALUE_OFFSET = 0x20;
+constexpr uint64_t DICT_BYTE_PLAYER_ENTRY_STRIDE = 0x18;
+constexpr uint64_t DICT_BYTE_PLAYER_VALUE_OFFSET = 0x10;
+
+constexpr uint64_t OFF_ROOT_NODE_WRAPPER = 0x748;
+constexpr uint64_t OFF_PLAIN_ROOT_TRANSFORM = 0x780;
+constexpr uint64_t OFF_HEAD_TF_NODE = 0x720;
+constexpr uint64_t OFF_HEAD_BONE_NODE = 0xA98;
+constexpr uint64_t OFF_ITRANSFORM_NODE_TRANSFORM = 0x10;
 
 constexpr uint64_t RVA_GET_TEAM_INDEX = 0x7219530;
 constexpr uint64_t RVA_GET_IS_REALLY_DEAD = 0x7220334;
@@ -53,6 +90,12 @@ constexpr uint64_t RVA_ROOT_TF = 0x721CF34;
 constexpr uint64_t RVA_GET_ROOT_TRANSFORM = 0x7203FEC;
 constexpr uint64_t RVA_GET_HEAD_TF = 0x72A5E34;
 constexpr uint64_t RVA_GET_HEAD_BONE_TRANSFORM = 0x7222278;
+constexpr uint64_t RVA_IS_IN_SKILL_TRANSFORM = 0x71FD6A0;
+constexpr uint64_t RVA_IS_IN_INVINCIBLE_TRANSFORM = 0x72D3050;
+constexpr uint64_t RVA_IS_WEARING_CAMOUFLAGE = 0x7222D80;
+constexpr uint64_t RVA_IS_IN_STEALTH = 0x720ED88;
+constexpr uint64_t RVA_IS_REALLY_IN_STEALTH = 0x730FB74;
+constexpr uint64_t RVA_CAN_BE_AIM_ASSIST_BY_STEALTH = 0x72D7EB8;
 
 constexpr uint64_t RVA_GET_HIP_TF = 0x72A5FC0;
 constexpr uint64_t RVA_GET_LEFT_ANKLE_TF = 0x72A63B4;
@@ -237,6 +280,16 @@ struct HitPartCheck {
     std::vector<std::string> notes;
 };
 
+struct SkillState {
+    std::optional<int32_t> transform;
+    std::optional<bool> camouflaged;
+    std::optional<int32_t> stealth_count;
+    bool in_skill_transform = false;      // Orion / Monkey transform
+    bool in_invincible_transform = false; // Orion invincible
+    bool wearing_camouflage = false;      // Wukong bush camouflage
+    bool in_stealth = false;              // Morse stealth
+};
+
 struct EspEntity {
     uint64_t player = 0;
     std::string name;
@@ -247,6 +300,10 @@ struct EspEntity {
     int32_t max_hp = 100;
     bool knocked = false;
     bool visible = false;
+    bool in_skill_transform = false;
+    bool in_invincible_transform = false;
+    bool wearing_camouflage = false;
+    bool in_stealth = false;
     float distance = -1.0f;
     std::optional<HeadHandle> head_handle;
 };
@@ -275,15 +332,20 @@ bool resolve_static_fields(const ProcessMem &mem, StaticInfo &out, std::string &
 bool resolve_state(const ProcessMem &mem, const StaticInfo &info,
                    std::optional<GameState> &out, std::string &err);
 
-bool player_is_plausible(const ProcessMem &mem, uint64_t player);
-PlayerCandidates scan_players(const ProcessMem &mem, uint64_t match_ctx);
+bool player_is_plausible(const Memory &mem, uint64_t player);
+PlayerCandidates scan_players(const Memory &mem, uint64_t match_ctx);
+std::optional<int32_t> read_player_team_field(const Memory &mem, uint64_t player);
 std::optional<int32_t> player_team(const ProcessMem &mem, uint64_t player, std::string *err = nullptr);
 TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local);
 std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
                                 std::string *err = nullptr);
 
+VisibilityCheck read_player_visibility_fields(const Memory &mem, uint64_t player);
 VisibilityCheck player_visibility(const ProcessMem &mem, uint64_t player);
+LifeCheck read_player_life_fields(const Memory &mem, uint64_t player);
 LifeCheck player_life(const ProcessMem &mem, uint64_t player);
+SkillState read_player_skill_state(const Memory &mem, uint64_t player);
+SkillState player_skill_state(const ProcessMem &mem, uint64_t player);
 std::optional<std::pair<Vec3, const char *>> player_root_position(const ProcessMem &mem,
                                                                   TransformReader &reader,
                                                                   uint64_t player);

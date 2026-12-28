@@ -24,6 +24,33 @@ bool valid_view_proj(const float m[16]) {
     return true;
 }
 
+float fov_circle_radius(const float m[16], float screen_width, float screen_height,
+                        float fov_deg) {
+    if (!valid_view_proj(m) || screen_width <= 1.0f || screen_height <= 1.0f ||
+        !std::isfinite(fov_deg)) {
+        return 0.0f;
+    }
+    const float w_row = std::sqrt(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]);
+    if (!(w_row > 1e-6f)) {
+        return 0.0f;
+    }
+    // Row norms of the view-projection upper 3x3 give the projection focal scale
+    // independent of camera rotation; w_row normalizes away projection scaling.
+    const float row0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]) / w_row;
+    const float row1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]) / w_row;
+    const float focal = (row0 * screen_width * 0.5f + row1 * screen_height * 0.5f) * 0.5f;
+    if (!std::isfinite(focal) || focal <= 0.0f) {
+        return 0.0f;
+    }
+    const float angle = std::clamp(fov_deg, 0.5f, 89.0f) * 3.14159265358979323846f / 180.0f;
+    float radius = std::tan(angle) * focal;
+    if (!std::isfinite(radius) || radius <= 0.0f) {
+        return 0.0f;
+    }
+    const float max_radius = std::hypot(screen_width, screen_height) * 2.0f;
+    return std::min(radius, max_radius);
+}
+
 bool project_world(const float m[16], const Vec3 &world, float screen_width, float screen_height,
                    ProjectedPoint &out) {
     if (screen_width <= 1.0f || screen_height <= 1.0f) {

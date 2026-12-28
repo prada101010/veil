@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +37,8 @@ public:
         }
     }
 
+    void put_u8(uint64_t addr, uint8_t v) { put(addr, &v, sizeof(v)); }
+    void put_u16(uint64_t addr, uint16_t v) { put(addr, &v, sizeof(v)); }
     void put_u32(uint64_t addr, uint32_t v) { put(addr, &v, sizeof(v)); }
     void put_i32(uint64_t addr, int32_t v) { put(addr, &v, sizeof(v)); }
     void put_u64(uint64_t addr, uint64_t v) { put(addr, &v, sizeof(v)); }
@@ -512,6 +515,17 @@ void test_projection() {
     bad[11] = 1.0f;
     bad[0] = NAN;
     CHECK(!valid_view_proj(bad));
+
+    // FOV circle radius matches tan(fov) * focal pixel scale.
+    const float r45 = fov_circle_radius(identity_proj, 1920.0f, 1080.0f, 45.0f);
+    CHECK(std::fabs(r45 - 750.0f) < 0.05f);
+    const float r30 = fov_circle_radius(identity_proj, 1920.0f, 1080.0f, 30.0f);
+    CHECK(std::fabs(r30 - 750.0f * std::tan(30.0f * 3.14159265f / 180.0f)) < 0.05f);
+    const float r90 = fov_circle_radius(identity_proj, 1920.0f, 1080.0f, 90.0f);
+    CHECK(r90 > 0.0f && r90 <= std::hypot(1920.0f, 1080.0f) * 2.0f + 0.01f);
+    CHECK(fov_circle_radius(identity_proj, 1920.0f, 1080.0f, NAN) == 0.0f);
+    CHECK(fov_circle_radius(identity_proj, 0.0f, 1080.0f, 45.0f) == 0.0f);
+    CHECK(fov_circle_radius(bad, 1920.0f, 1080.0f, 45.0f) == 0.0f);
 }
 
 void test_il2cpp_string() {
@@ -671,6 +685,244 @@ void test_fire_tracker() {
     CHECK(diff_fire(nan_a, missing).empty());
 }
 
+void test_direct_player_fields() {
+    FakeMem mem;
+    const uint64_t player = 0x20000;
+    mem.put_i32(player + OFF_PLAYER_TEAM_INDEX, 7);
+    CHECK(read_player_team_field(mem, player).value_or(-99) == 7);
+    CHECK(!read_player_team_field(mem, 0).has_value());
+
+    const uint64_t vis_b = 0x21000;
+    const uint64_t vis_a = 0x21100;
+    const uint64_t vis_c = 0x21200;
+    mem.put_u64(player + OFF_VISIBLE_ARRAY_B, vis_b);
+    mem.put_u32(vis_b + 0x10, 1);
+    mem.put_u8(vis_b + 0x14, 0);
+    mem.put_u32(vis_b + 0x18, 1);
+    mem.put_u64(player + OFF_VISIBLE_ARRAY_A, vis_a);
+    mem.put_u32(vis_a + 0x10, UINT32_MAX);
+    mem.put_u8(vis_a + 0x14, 0);
+    mem.put_u32(vis_a + 0x18, 0);
+    mem.put_u64(player + OFF_VISIBLE_ARRAY_C, vis_c);
+    mem.put_u32(vis_c + 0x10, 0);
+    mem.put_u8(vis_c + 0x14, 0);
+    mem.put_u32(vis_c + 0x18, 1);
+    VisibilityCheck vis = read_player_visibility_fields(mem, player);
+    CHECK(vis.arrays[0] && vis.arrays[0]->eval().value_or(false));
+    CHECK(vis.arrays[1] && vis.arrays[1]->eval().value_or(false));
+    CHECK(vis.arrays[2] && !vis.arrays[2]->eval().value_or(true));
+
+    const uint64_t pool = 0x22000;
+    const uint64_t datas = 0x23000;
+    const uint64_t hp_elem = 0x24000;
+    const uint64_t max_elem = 0x24100;
+    const uint64_t knock_elem = 0x24200;
+    mem.put_u64(player + OFF_PLAYER_PRI_DATA_POOL, pool);
+    mem.put_u64(pool + OFF_PRI_DATAS, datas);
+    mem.put_i32(pool + OFF_PRI_MAX_VAR_COUNT, 0x110);
+    mem.put_i32(datas + 0x18, 0x110);
+    mem.put_u64(datas + 0x20 + 0 * 8, hp_elem);
+    mem.put_u16(hp_elem + OFF_PRI_DATA_VALUE, 75);
+    mem.put_u64(datas + 0x20 + 1 * 8, max_elem);
+    mem.put_u16(max_elem + OFF_PRI_DATA_VALUE, 100);
+    mem.put_u64(datas + 0x20 + 0x109 * 8, knock_elem);
+    mem.put_u8(knock_elem + OFF_PRI_DATA_VALUE, 0);
+    mem.put_u8(player + OFF_PLAYER_IS_DEAD, 0);
+    mem.put_u8(player + OFF_PLAYER_IS_PENDING_REVIVE, 0);
+    mem.put_u8(player + OFF_IS_FROZEN_KNOCK_DOWN, 0);
+    mem.put_u8(player + OFF_IS_KNOCKED_DOWN_BLEED, 0);
+    mem.put_u8(player + OFF_IS_KNOCK_DOWN_BLEEDING_FROM_GS, 0);
+
+    LifeCheck life = read_player_life_fields(mem, player);
+    CHECK(life.is_dead.has_value() && !*life.is_dead);
+    CHECK(life.really_dead.has_value() && !*life.really_dead);
+    CHECK(life.cur_hp.value_or(-1) == 75);
+    CHECK(life.max_hp.value_or(-1) == 100);
+    CHECK(life.knock_down_from_pri.has_value() && !*life.knock_down_from_pri);
+    CHECK(!life.knocked);
+    CHECK(life.alive.has_value() && *life.alive);
+
+    // Knockdown flag from PRI.
+    mem.put_u8(knock_elem + OFF_PRI_DATA_VALUE, 1);
+    life = read_player_life_fields(mem, player);
+    CHECK(life.knocked);
+    CHECK(life.alive.has_value() && !*life.alive);
+    mem.put_u8(knock_elem + OFF_PRI_DATA_VALUE, 0);
+
+    // Dead + pending revive is not IsReallyDead.
+    mem.put_u8(player + OFF_PLAYER_IS_DEAD, 1);
+    mem.put_u8(player + OFF_PLAYER_IS_PENDING_REVIVE, 1);
+    life = read_player_life_fields(mem, player);
+    CHECK(life.is_dead.value_or(false));
+    CHECK(life.really_dead.has_value() && !*life.really_dead);
+    CHECK(life.knocked);
+    CHECK(life.alive.has_value() && !*life.alive);
+    mem.put_u8(player + OFF_PLAYER_IS_PENDING_REVIVE, 0);
+    life = read_player_life_fields(mem, player);
+    CHECK(life.really_dead.value_or(false));
+}
+
+void test_skill_state() {
+    FakeMem mem;
+    const uint64_t orion = 0x30000;
+    mem.put_i32(orion + OFF_PLAYER_SKILL_TRANSFORM, 5);
+    mem.put_u8(orion + OFF_PLAYER_WEARING_CAMOUFLAGE, 0);
+    mem.put_u64(orion + OFF_PLAYER_STEALTH_DICT, 0);
+    SkillState s = read_player_skill_state(mem, orion);
+    CHECK(s.transform.value_or(-1) == 5);
+    CHECK(s.in_skill_transform);
+    CHECK(s.in_invincible_transform);
+    CHECK(s.camouflaged.has_value() && !*s.camouflaged);
+    CHECK(!s.wearing_camouflage);
+    CHECK(s.stealth_count.value_or(-1) == 0);
+    CHECK(!s.in_stealth);
+
+    const uint64_t wukong = 0x30100;
+    mem.put_i32(wukong + OFF_PLAYER_SKILL_TRANSFORM, 1);
+    mem.put_u8(wukong + OFF_PLAYER_WEARING_CAMOUFLAGE, 1);
+    mem.put_u64(wukong + OFF_PLAYER_STEALTH_DICT, 0);
+    s = read_player_skill_state(mem, wukong);
+    CHECK(s.in_skill_transform);
+    CHECK(!s.in_invincible_transform);
+    CHECK(s.camouflaged.value_or(false));
+    CHECK(s.wearing_camouflage);
+    CHECK(!s.in_stealth);
+
+    const uint64_t morse = 0x30200;
+    const uint64_t dict = 0x31000;
+    mem.put_i32(morse + OFF_PLAYER_SKILL_TRANSFORM, 0);
+    mem.put_u8(morse + OFF_PLAYER_WEARING_CAMOUFLAGE, 0);
+    mem.put_u64(morse + OFF_PLAYER_STEALTH_DICT, dict);
+    mem.put_i32(dict + OFF_DICT_COUNT, 3);
+    mem.put_i32(dict + OFF_DICT_FREE_COUNT, 1);
+    s = read_player_skill_state(mem, morse);
+    CHECK(s.stealth_count.value_or(-1) == 2);
+    CHECK(s.in_stealth);
+
+    const uint64_t empty = 0x30300;
+    const uint64_t empty_dict = 0x31100;
+    mem.put_i32(empty + OFF_PLAYER_SKILL_TRANSFORM, 0);
+    mem.put_u8(empty + OFF_PLAYER_WEARING_CAMOUFLAGE, 0);
+    mem.put_u64(empty + OFF_PLAYER_STEALTH_DICT, empty_dict);
+    mem.put_i32(empty_dict + OFF_DICT_COUNT, 2);
+    mem.put_i32(empty_dict + OFF_DICT_FREE_COUNT, 2);
+    s = read_player_skill_state(mem, empty);
+    CHECK(s.stealth_count.value_or(-1) == 0);
+    CHECK(!s.in_stealth);
+
+    const uint64_t broken = 0x30400;
+    const uint64_t broken_dict = 0x31200;
+    mem.put_i32(broken + OFF_PLAYER_SKILL_TRANSFORM, 0);
+    mem.put_u8(broken + OFF_PLAYER_WEARING_CAMOUFLAGE, 0);
+    mem.put_u64(broken + OFF_PLAYER_STEALTH_DICT, broken_dict);
+    mem.put_i32(broken_dict + OFF_DICT_COUNT, 1);
+    mem.put_i32(broken_dict + OFF_DICT_FREE_COUNT, 2);
+    s = read_player_skill_state(mem, broken);
+    CHECK(!s.stealth_count.has_value());
+    CHECK(!s.in_stealth);
+}
+
+void test_scan_players_collections() {
+    FakeMem mem;
+    const uint64_t match_ctx = 0x100000;
+    const uint64_t p1 = 0x300000;
+    const uint64_t p2 = 0x301000;
+    const uint64_t p3 = 0x302000;
+    const uint64_t p4 = 0x303000;
+    for (uint64_t p : {p1, p2, p3, p4}) {
+        mem.put_i32(p + OFF_PLAYER_TEAM_INDEX, 2);
+    }
+
+    // Dictionary<HMGPJFPFGNN, Player> at 0x128 with value offset 0x20, stride 0x28.
+    const uint64_t dict_a = 0x200000;
+    const uint64_t entries_a = 0x200100;
+    mem.put_u64(match_ctx + OFF_MATCH_DICT_A, dict_a);
+    mem.put_u64(dict_a + OFF_DICT_ENTRIES, entries_a);
+    mem.put_i32(dict_a + OFF_DICT_COUNT, 3);
+    mem.put_i32(entries_a + 0x18, 4);
+    const uint64_t data_a = entries_a + 0x20;
+    mem.put_i32(data_a + 0 * DICT_PLAYER_ENTRY_STRIDE, 1);
+    mem.put_u64(data_a + 0 * DICT_PLAYER_ENTRY_STRIDE + DICT_PLAYER_VALUE_OFFSET, p1);
+    mem.put_i32(data_a + 1 * DICT_PLAYER_ENTRY_STRIDE, -1); // free entry
+    mem.put_u64(data_a + 1 * DICT_PLAYER_ENTRY_STRIDE + DICT_PLAYER_VALUE_OFFSET, 0);
+    mem.put_i32(data_a + 2 * DICT_PLAYER_ENTRY_STRIDE, 2);
+    mem.put_u64(data_a + 2 * DICT_PLAYER_ENTRY_STRIDE + DICT_PLAYER_VALUE_OFFSET, p2);
+
+    // Dictionary<byte, Player> at 0x148 with value offset 0x10, stride 0x18.
+    const uint64_t dict_b = 0x210000;
+    const uint64_t entries_b = 0x210100;
+    mem.put_u64(match_ctx + OFF_MATCH_DICT_BYTE, dict_b);
+    mem.put_u64(dict_b + OFF_DICT_ENTRIES, entries_b);
+    mem.put_i32(dict_b + OFF_DICT_COUNT, 1);
+    mem.put_i32(entries_b + 0x18, 1);
+    const uint64_t data_b = entries_b + 0x20;
+    mem.put_i32(data_b, 3);
+    mem.put_u64(data_b + DICT_BYTE_PLAYER_VALUE_OFFSET, p3);
+
+    // List at 0x158 (p2 duplicate + p4) and hashset at 0x668 (p1 duplicate).
+    const uint64_t list = 0x220000;
+    const uint64_t list_items = 0x220100;
+    mem.put_u64(match_ctx + OFF_MATCH_LIST_A, list);
+    mem.put_u64(list + 0x10, list_items);
+    mem.put_i32(list + 0x18, 2);
+    mem.put_i32(list_items + 0x18, 2);
+    mem.put_u64(list_items + 0x20, p2);
+    mem.put_u64(list_items + 0x28, p4);
+
+    const uint64_t set = 0x230000;
+    const uint64_t set_slots = 0x230100;
+    mem.put_u64(match_ctx + OFF_MATCH_HASHSET, set);
+    mem.put_u64(set + 0x18, set_slots);
+    mem.put_i32(set + 0x20, 1);
+    mem.put_i32(set + 0x28, 0);
+    mem.put_i32(set_slots + 0x18, 1);
+    mem.put_u64(set_slots + 0x20 + 8, p1);
+
+    mem.put_u64(match_ctx + OFF_MATCH_PLAYER, p4);
+
+    PlayerCandidates scan = scan_players(mem, match_ctx);
+    CHECK(scan.players.size() == 4);
+    for (uint64_t p : {p1, p2, p3, p4}) {
+        CHECK(std::find(scan.players.begin(), scan.players.end(), p) != scan.players.end());
+    }
+    bool has_dict_note = false;
+    for (const auto &note : scan.notes) {
+        if (note.find("dict@0x128") != std::string::npos &&
+            note.find("count=3") != std::string::npos) {
+            has_dict_note = true;
+        }
+    }
+    CHECK(has_dict_note);
+
+    // Malformed dictionary must not crash or add players.
+    FakeMem bad;
+    const uint64_t bad_ctx = 0x110000;
+    const uint64_t bad_dict = 0x240000;
+    bad.put_u64(bad_ctx + OFF_MATCH_DICT_A, bad_dict);
+    bad.put_u64(bad_dict + OFF_DICT_ENTRIES, 0);
+    bad.put_i32(bad_dict + OFF_DICT_COUNT, 5);
+    PlayerCandidates bad_scan = scan_players(bad, bad_ctx);
+    CHECK(bad_scan.players.empty());
+}
+
+void test_aim_eligibility() {
+    EspEntity e;
+    e.visible = true;
+    CHECK(aim_entity_eligible(e));
+    e.in_stealth = true;
+    CHECK(!aim_entity_eligible(e));
+    e.in_stealth = false;
+    e.knocked = true;
+    CHECK(!aim_entity_eligible(e));
+    e.knocked = false;
+    e.visible = false;
+    CHECK(!aim_entity_eligible(e));
+    e.visible = true;
+    e.in_skill_transform = true;
+    e.wearing_camouflage = true;
+    CHECK(aim_entity_eligible(e));
+}
+
 } // namespace
 
 int main() {
@@ -683,6 +935,10 @@ int main() {
     test_look_rotation();
     test_hit_parts();
     test_fire_tracker();
+    test_direct_player_fields();
+    test_skill_state();
+    test_scan_players_collections();
+    test_aim_eligibility();
     if (g_failures == 0) {
         std::printf("all core tests passed\n");
         return 0;

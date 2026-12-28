@@ -548,13 +548,17 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Aim")) {
-            const bool silent = options.silent_aim.load();
             menu_checkbox("Silent aim", options.silent_aim);
-            ImGui::BeginDisabled(!silent);
+            menu_checkbox("Tampilkan FOV", options.show_fov);
+            const bool silent = options.silent_aim.load();
+            const bool show_fov = options.show_fov.load();
+            ImGui::BeginDisabled(!silent && !show_fov);
             float fov = options.aim_fov.load();
             if (ImGui::SliderFloat("FOV", &fov, 1.0f, 180.0f, "%.0f deg")) {
                 options.aim_fov.store(std::clamp(fov, 1.0f, 180.0f));
             }
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(!silent);
             int part_index = std::clamp(options.aim_part.load(), 0, HIT_PART_COUNT - 1);
             if (ImGui::BeginCombo("Hit part", hit_part_label(hit_part_at(part_index)))) {
                 for (int i = 0; i < HIT_PART_COUNT; ++i) {
@@ -570,7 +574,7 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
                 ImGui::EndCombo();
             }
             ImGui::EndDisabled();
-            ImGui::TextDisabled("Team check, visible, ignore knock: aktif");
+            ImGui::TextDisabled("Team check, visible, ignore knock, ignore Morse: aktif");
             ImGui::TextDisabled("Aim aktif hanya selama match");
             ImGui::EndTabItem();
         }
@@ -608,52 +612,68 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
 
 void render_esp(const Snapshot &snap, EspOptions &options, const DisplayInfo &display,
                 float font_scale) {
-    if (!options.esp_enabled.load()) {
-        return;
-    }
+    const bool esp_enabled = options.esp_enabled.load();
     const bool ignore_knockdown = options.ignore_knockdown.load();
     const bool visible_only = options.visible_only.load();
     auto passes_filter = [&](const EspEntity &e) {
         if (ignore_knockdown && e.knocked) {
             return false;
         }
-        if (visible_only && !e.visible) {
+        if (visible_only && !e.visible && !e.in_skill_transform && !e.wearing_camouflage) {
             return false;
         }
         return true;
     };
 
-    size_t nearby = 0;
-    for (const auto &e : snap.entities) {
-        if (passes_filter(e) && e.distance >= 0.0f && e.distance <= NEARBY_RADIUS_M) {
-            ++nearby;
-        }
-    }
-
     ImDrawList *draw = ImGui::GetBackgroundDrawList();
     const float width = static_cast<float>(display.width);
     const float height = static_cast<float>(display.height);
 
-    if (snap.in_match && options.show_alert.load()) {
-        char alert[96];
-        std::snprintf(alert, sizeof(alert), "Musuh dekat <=%.0fm: %zu", NEARBY_RADIUS_M, nearby);
-        ImVec2 text_size = ImGui::CalcTextSize(alert);
-        const float pad_x = 10.0f * font_scale;
-        const float pad_y = 5.0f * font_scale;
-        const float x = (width - text_size.x) * 0.5f;
-        const float y = 8.0f * font_scale;
-        const ImU32 border = nearby > 0 ? IM_COL32(255, 80, 80, 235) : IM_COL32(160, 170, 190, 180);
-        const ImU32 text_color = nearby > 0 ? IM_COL32(255, 110, 110, 255) : IM_COL32(220, 225, 235, 230);
-        draw->AddRectFilled(ImVec2(x - pad_x, y - pad_y),
-                            ImVec2(x + text_size.x + pad_x, y + text_size.y + pad_y),
-                            IM_COL32(12, 14, 20, 205), 6.0f * font_scale);
-        draw->AddRect(ImVec2(x - pad_x, y - pad_y),
-                      ImVec2(x + text_size.x + pad_x, y + text_size.y + pad_y),
-                      border, 6.0f * font_scale, 0, 1.5f * font_scale);
-        draw->AddText(ImVec2(x, y), text_color, alert);
+    if (esp_enabled) {
+        size_t nearby = 0;
+        for (const auto &e : snap.entities) {
+            if (passes_filter(e) && e.distance >= 0.0f && e.distance <= NEARBY_RADIUS_M) {
+                ++nearby;
+            }
+        }
+
+        if (snap.in_match && options.show_alert.load()) {
+            char alert[96];
+            std::snprintf(alert, sizeof(alert), "Musuh dekat <=%.0fm: %zu", NEARBY_RADIUS_M,
+                          nearby);
+            ImVec2 text_size = ImGui::CalcTextSize(alert);
+            const float pad_x = 10.0f * font_scale;
+            const float pad_y = 5.0f * font_scale;
+            const float x = (width - text_size.x) * 0.5f;
+            const float y = 8.0f * font_scale;
+            const ImU32 border =
+                nearby > 0 ? IM_COL32(255, 80, 80, 235) : IM_COL32(160, 170, 190, 180);
+            const ImU32 text_color =
+                nearby > 0 ? IM_COL32(255, 110, 110, 255) : IM_COL32(220, 225, 235, 230);
+            draw->AddRectFilled(ImVec2(x - pad_x, y - pad_y),
+                                ImVec2(x + text_size.x + pad_x, y + text_size.y + pad_y),
+                                IM_COL32(12, 14, 20, 205), 6.0f * font_scale);
+            draw->AddRect(ImVec2(x - pad_x, y - pad_y),
+                          ImVec2(x + text_size.x + pad_x, y + text_size.y + pad_y), border,
+                          6.0f * font_scale, 0, 1.5f * font_scale);
+            draw->AddText(ImVec2(x, y), text_color, alert);
+        }
     }
 
     if (!snap.in_match || !snap.camera.valid) {
+        return;
+    }
+
+    if (options.show_fov.load()) {
+        const float radius =
+            fov_circle_radius(snap.camera.m, width, height, options.aim_fov.load());
+        if (radius > 0.0f) {
+            draw->AddCircle(ImVec2(width * 0.5f, height * 0.5f), radius,
+                            IM_COL32(255, 255, 255, 255), 0, 1.5f * font_scale);
+        }
+    }
+
+    if (!esp_enabled) {
         return;
     }
 
@@ -715,12 +735,11 @@ void render_esp(const Snapshot &snap, EspOptions &options, const DisplayInfo &di
             draw->AddRectFilled(ImVec2(bx0, top), ImVec2(bx1, bottom),
                                 IM_COL32(8, 8, 10, 210));
             const ImU32 hp_color = IM_COL32(static_cast<int>(255.0f * (1.0f - ratio)),
-                                            static_cast<int>(255.0f * ratio),
-                                            60, 255);
+                                            static_cast<int>(255.0f * ratio), 60, 255);
             draw->AddRectFilled(ImVec2(bx0, bottom - box_height * ratio),
                                 ImVec2(bx1, bottom), hp_color);
-            draw->AddRect(ImVec2(bx0, top), ImVec2(bx1, bottom),
-                          IM_COL32(0, 0, 0, 220), 0.0f, 0, 1.0f);
+            draw->AddRect(ImVec2(bx0, top), ImVec2(bx1, bottom), IM_COL32(0, 0, 0, 220), 0.0f,
+                          0, 1.0f);
         }
 
         if (show_name && (!e.name.empty() || e.knocked)) {
