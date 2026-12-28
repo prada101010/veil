@@ -13,6 +13,7 @@ endif()
 set(ESP_CORE_SOURCES
     src/core/mem.cpp
     src/core/arm64.cpp
+    src/core/anticheat.cpp
     src/core/transform.cpp
     src/core/esp.cpp
     src/core/game.cpp

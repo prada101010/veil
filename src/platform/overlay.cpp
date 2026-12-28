@@ -22,6 +22,7 @@
 
 #include "ANativeWindowCreator.h"
 #include "core/aim.hpp"
+#include "core/anticheat.hpp"
 #include "core/esp.hpp"
 #include "core/game.hpp"
 #include "imgui.h"
@@ -103,6 +104,8 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
     TransformReader reader;
     auto last_launch = FireClock::time_point{};
     auto next_state_refresh = FireClock::now();
+    auto next_anticheat_refresh = FireClock::time_point{};
+    AntiCheatPatcher anticheat;
     int state_errors = 0;
     std::string last_connect_error;
 
@@ -216,6 +219,8 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                 continue;
             }
             last_connect_error.clear();
+            anticheat.reset();
+            next_anticheat_refresh = FireClock::time_point{};
             have_static = false;
             state.reset();
             state_errors = 0;
@@ -230,6 +235,17 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
         }
 
         auto now = FireClock::now();
+
+        if (now >= next_anticheat_refresh) {
+            std::string msg = anticheat.apply(*mem);
+            if (!msg.empty()) {
+                log_line(msg);
+            }
+            bool all = anticheat.root_patched() && anticheat.reports_patched() &&
+                       anticheat.tdm_patched();
+            next_anticheat_refresh =
+                now + (all ? std::chrono::milliseconds(250) : std::chrono::milliseconds(100));
+        }
 
         if (!have_static) {
             StaticInfo found;
