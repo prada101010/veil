@@ -342,6 +342,7 @@ std::optional<int32_t> read_player_team_field(const Memory &mem, uint64_t player
 std::optional<uint8_t> read_player_id_team_field(const Memory &mem, uint64_t player);
 std::optional<int32_t> player_team(const ProcessMem &mem, uint64_t player, std::string *err = nullptr);
 TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local);
+bool is_teamless_mode(uint32_t game_mode);
 std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
                                 std::string *err = nullptr);
 

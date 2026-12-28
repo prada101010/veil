@@ -975,6 +975,10 @@ void test_aim_eligibility() {
 }
 
 void test_anticheat_plan() {
+    CHECK(is_teamless_mode(23));
+    CHECK(is_teamless_mode(301));
+    CHECK(!is_teamless_mode(1));
+    CHECK(!is_teamless_mode(24));
     const uint64_t base = 0x7000000000ULL;
     CHECK(RVA_ANOGS_ROOT_READY + 1 <= RVA_ANOGS_ROOT_EVIDENCE);
     CHECK(RVA_ANOGS_ROOT_EVIDENCE + ANOGS_ROOT_EVIDENCE_LEN <= RVA_ANOGS_ROOT_CTX_PTR);

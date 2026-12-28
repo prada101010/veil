@@ -346,8 +346,8 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             snap.camera = last_col.camera;
             snap.entities = last_col.entities;
             if (last_col.camera.valid) {
-                snap.status = fmt("Match active - enemies %zu - team %zu - dead/knock %zu",
-                                  snap.entities.size(), last_col.teammates,
+                snap.status = fmt("Match active (mode %u) - enemies %zu - team %zu - dead/knock %zu",
+                                  state->game_mode, snap.entities.size(), last_col.teammates,
                                   last_col.dead_or_knocked);
             } else {
                 snap.status = fmt("Match active - enemies %zu - camera not valid yet",

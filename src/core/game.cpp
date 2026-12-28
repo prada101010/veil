@@ -1142,6 +1142,13 @@ TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local) {
     return judge;
 }
 
+bool is_teamless_mode(uint32_t game_mode) {
+    // tcp.EMatch.GameMode.GameMode_Training and offline training (message
+    // EGAMEMODE_OFFLINE_TRAINING): every player shares team 0, so team checks
+    // would filter out all targets.
+    return game_mode == 23 || game_mode == 301;
+}
+
 std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
                                 std::string *err) {
     // MatchGame.IsSameTeam compares PlayerID byte (+0x488), not only TeamIndex.
@@ -2158,6 +2165,7 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
     }
     vlog(fmt("[local] transform layout=%s", reader.layout_name()));
 
+    const bool teamless = is_teamless_mode(state.game_mode);
     TeamJudge judge = make_team_judge(mem, state.local_player);
     if (judge.local_team) {
         vlog(fmt("[team] local_team=%d", *judge.local_team));
@@ -2188,18 +2196,20 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
             continue;
         }
         std::string team_err;
-        auto same_opt = is_teammate(mem, judge, player, &team_err);
-        if (!same_opt) {
-            col.team_unknown++;
-            vlog(fmt("[player] 0x%llX team? (%s) -> skip", static_cast<unsigned long long>(player),
-                     team_err.c_str()));
-            continue;
-        }
-        if (*same_opt) {
-            col.teammates++;
-            vlog(fmt("[player] 0x%llX same_team=1 -> skip",
-                     static_cast<unsigned long long>(player)));
-            continue;
+        if (!teamless) {
+            auto same_opt = is_teammate(mem, judge, player, &team_err);
+            if (!same_opt) {
+                col.team_unknown++;
+                vlog(fmt("[player] 0x%llX team? (%s) -> skip",
+                         static_cast<unsigned long long>(player), team_err.c_str()));
+                continue;
+            }
+            if (*same_opt) {
+                col.teammates++;
+                vlog(fmt("[player] 0x%llX same_team=1 -> skip",
+                         static_cast<unsigned long long>(player)));
+                continue;
+            }
         }
 
         LifeCheck life = player_life(mem, player);
