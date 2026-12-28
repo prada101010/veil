@@ -244,7 +244,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             bool all = anticheat.root_patched() && anticheat.reports_patched() &&
                        anticheat.tdm_patched();
             next_anticheat_refresh =
-                now + (all ? std::chrono::milliseconds(250) : std::chrono::milliseconds(100));
+                now + (all ? std::chrono::milliseconds(50) : std::chrono::milliseconds(100));
         }
 
         if (!have_static) {
@@ -366,9 +366,8 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             FireSnapshot fs = FireSnapshot::capture(*mem, state->local_player);
             armed = tracker.update(fs, now);
             if (armed && !aim_was_armed) {
-                // Simpan aim asli sebelum menulis; seleksi target memakai arah ini,
-                // bukan quaternion yang baru saja ditimpa.
-                aim_base = current_aim(*mem, state->local_player);
+                // Simpan aim visual asli sebelum menulis.
+                aim_base = current_visual_aim(*mem, state->local_player);
                 aim_target.reset();
                 next_aim_target = now;
                 std::string changed;
@@ -385,8 +384,8 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             aim_was_armed = armed;
 
             if (armed) {
-                if (!aim_base) {
-                    aim_base = current_aim(*mem, state->local_player);
+                if (auto live = current_visual_aim(*mem, state->local_player)) {
+                    aim_base = live;
                 }
                 if (aim_base && now >= next_aim_target) {
                     auto origin = aim_origin(*mem, reader, state->local_player,

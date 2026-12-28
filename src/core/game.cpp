@@ -134,6 +134,15 @@ void push_unique_player(const Memory &mem, std::vector<uint64_t> &out, uint64_t 
     }
 }
 
+void push_unique_ai(std::vector<uint64_t> &out, uint64_t pawn) {
+    if (!is_user_ptr(pawn)) {
+        return;
+    }
+    if (std::find(out.begin(), out.end(), pawn) == out.end()) {
+        out.push_back(pawn);
+    }
+}
+
 void collect_list(const Memory &mem, uint64_t list, const std::string &label,
                   std::vector<uint64_t> &out, std::vector<std::string> &notes) {
     if (!is_user_ptr(list)) {
@@ -240,7 +249,8 @@ void collect_hashset(const Memory &mem, uint64_t set, const std::string &label,
 
 void collect_dictionary(const Memory &mem, uint64_t dict, const std::string &label,
                         uint64_t entry_stride, uint64_t value_offset,
-                        std::vector<uint64_t> &out, std::vector<std::string> &notes) {
+                        std::vector<uint64_t> &out, std::vector<std::string> &notes,
+                        bool ai_values = false) {
     if (!is_user_ptr(dict)) {
         notes.push_back(label + ": pointer dictionary invalid");
         return;
@@ -284,7 +294,11 @@ void collect_dictionary(const Memory &mem, uint64_t dict, const std::string &lab
         if (!ptr) {
             break;
         }
-        push_unique_player(mem, out, *ptr);
+        if (ai_values) {
+            push_unique_ai(out, *ptr);
+        } else {
+            push_unique_player(mem, out, *ptr);
+        }
     }
     notes.push_back(fmt("%s: count=%d len=%d read=%zu +%zu", label.c_str(), *count, *array_len,
                         read_count, out.size() - before));
@@ -1091,6 +1105,15 @@ PlayerCandidates scan_players(const Memory &mem, uint64_t match_ctx) {
                                 static_cast<unsigned long long>(*single),
                                 out.players.size() - before));
     }
+    auto ai_dict = mem_u64(mem, match_ctx + OFF_MATCH_DICT_AI);
+    if (!ai_dict) {
+        out.notes.push_back("ai@0x168: gagal baca pointer");
+    } else if (*ai_dict == 0) {
+        out.notes.push_back("ai@0x168: null");
+    } else {
+        collect_dictionary(mem, *ai_dict, "ai@0x168", DICT_PLAYER_ENTRY_STRIDE,
+                           DICT_PLAYER_VALUE_OFFSET, out.ai_pawns, out.notes, true);
+    }
     return out;
 }
 
@@ -1152,13 +1175,15 @@ bool is_teamless_mode(uint32_t game_mode) {
 std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
                                 std::string *err) {
     // MatchGame.IsSameTeam compares PlayerID byte (+0x488), not only TeamIndex.
+    // Trust it alone when present: in solo/training modes every player can have
+    // TeamIndex 0 while the PlayerID byte still distinguishes teams.
     auto local_pid_team = read_player_id_team_field(mem, judge.local);
     auto enemy_pid_team = read_player_id_team_field(mem, enemy);
+    if (local_pid_team && enemy_pid_team) {
+        return *local_pid_team == *enemy_pid_team;
+    }
     std::string enemy_err;
     auto enemy_team = player_team(mem, enemy, &enemy_err);
-    if (local_pid_team && enemy_pid_team && *local_pid_team == *enemy_pid_team) {
-        return true;
-    }
     if (judge.local_team && enemy_team) {
         return *judge.local_team == *enemy_team;
     }
@@ -1885,6 +1910,20 @@ std::optional<Quat> current_aim(const ProcessMem &mem, uint64_t local) {
     return q.normalized();
 }
 
+std::optional<Quat> current_visual_aim(const ProcessMem &mem, uint64_t local) {
+    uint8_t raw[16];
+    if (mem.read(local + OFF_CAMERA_AIM_ROTATION, raw, sizeof(raw))) {
+        float f[4];
+        std::memcpy(f, raw, sizeof(f));
+        Quat q{f[0], f[1], f[2], f[3]};
+        float len = q.length();
+        if (q.is_finite() && len >= 0.5f && len <= 1.5f) {
+            return q.normalized();
+        }
+    }
+    return current_aim(mem, local);
+}
+
 bool write_aim(ProcessMem &mem, uint64_t local, const Quat &rotation) {
     auto normalized = rotation.normalized();
     if (!normalized) {
@@ -2138,6 +2177,70 @@ CameraMatrix resolve_camera(const ProcessMem &mem, TransformReader &reader,
     return result;
 }
 
+namespace {
+
+std::optional<Vec3> ai_managed_position(const ProcessMem &mem, TransformReader &reader,
+                                        uint64_t managed_transform) {
+    if (!is_user_ptr(managed_transform)) {
+        return std::nullopt;
+    }
+    auto native = managed_to_native(mem, managed_transform);
+    if (!native) {
+        return std::nullopt;
+    }
+    auto pos = reader.world_position(mem, *native);
+    if (!pos || !pos->is_finite()) {
+        return std::nullopt;
+    }
+    return pos;
+}
+
+std::vector<Vec3> ai_pawn_positions(const ProcessMem &mem, TransformReader &reader,
+                                    uint64_t pawn) {
+    std::vector<Vec3> positions;
+    auto add = [&](const std::optional<Vec3> &pos) {
+        if (!pos) {
+            return;
+        }
+        for (const auto &existing : positions) {
+            if (existing.sub(*pos).length() < 0.05f) {
+                return;
+            }
+        }
+        positions.push_back(*pos);
+    };
+    for (uint64_t off : {OFF_AI_NODE_A, OFF_AI_NODE_B}) {
+        auto wrapper = mem_u64(mem, pawn + off);
+        if (!wrapper || !is_user_ptr(*wrapper)) {
+            continue;
+        }
+        auto managed = mem_u64(mem, *wrapper + OFF_ITRANSFORM_NODE_TRANSFORM);
+        if (managed) {
+            add(ai_managed_position(mem, reader, *managed));
+        }
+    }
+    for (uint64_t rva : {RVA_AI_GET_HEAD_TF, RVA_AI_GET_HIP_TF}) {
+        EmuOutcome out;
+        if (call_method(mem, rva, {pawn}, MAX_PLAYER_METHOD_STEPS, out)) {
+            add(ai_managed_position(mem, reader, out.x0));
+        }
+    }
+    if (auto direct = mem_u64(mem, pawn + OFF_AI_TRANSFORM)) {
+        add(ai_managed_position(mem, reader, *direct));
+    }
+    return positions;
+}
+
+std::optional<uint32_t> ai_uint_method(const ProcessMem &mem, uint64_t rva, uint64_t pawn) {
+    EmuOutcome out;
+    if (!call_method(mem, rva, {pawn}, MAX_PLAYER_METHOD_STEPS, out)) {
+        return std::nullopt;
+    }
+    return static_cast<uint32_t>(out.x0);
+}
+
+} // namespace
+
 EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const GameState &state,
                           TransformReader &reader, bool verbose, const LogSink &log) {
     EspCollection col;
@@ -2319,6 +2422,75 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
                  weapon_source.c_str(), entity.root.x, entity.root.y, entity.root.z,
                  root->second, entity.head.x, entity.head.y, entity.head.z, head.source.c_str(),
                  distance));
+    }
+
+    for (uint64_t pawn : scan.ai_pawns) {
+        col.candidates++;
+        if (!is_user_ptr(pawn)) {
+            col.head_failed++;
+            continue;
+        }
+        auto positions = ai_pawn_positions(mem, reader, pawn);
+        if (positions.empty()) {
+            col.head_failed++;
+            vlog(fmt("[ai] 0x%llX no transform -> skip",
+                     static_cast<unsigned long long>(pawn)));
+            continue;
+        }
+        std::sort(positions.begin(), positions.end(),
+                  [](const Vec3 &a, const Vec3 &b) { return a.y < b.y; });
+        Vec3 root = positions.front();
+        Vec3 head = positions.back();
+        if (positions.size() == 1) {
+            head = root.add(Vec3{0.0f, 1.6f, 0.0f});
+        } else if (head.sub(root).length() > 3.0f) {
+            head = root.add(Vec3{0.0f, 1.6f, 0.0f});
+        }
+
+        auto max_hp = ai_uint_method(mem, RVA_AI_GET_MAX_HP, pawn);
+        auto cur_hp = ai_uint_method(mem, RVA_AI_GET_CUR_HP, pawn);
+        int32_t hp = 100;
+        int32_t max = 100;
+        if (max_hp && *max_hp > 0) {
+            max = static_cast<int32_t>(*max_hp);
+        }
+        if (cur_hp) {
+            hp = static_cast<int32_t>(*cur_hp);
+        }
+        if (max < hp) {
+            max = hp;
+        }
+
+        std::string name;
+        if (auto str = mem_u64(mem, pawn + OFF_AI_NAME)) {
+            if (auto parsed = read_il2cpp_string(mem, *str)) {
+                name = *parsed;
+            }
+        }
+        if (name.empty()) {
+            name = "Dummy";
+        }
+
+        EspEntity entity;
+        entity.player = pawn;
+        entity.is_ai = true;
+        entity.name = std::move(name);
+        entity.head = head;
+        entity.root = root;
+        entity.hp = hp;
+        entity.max_hp = max;
+        entity.visible = true;
+        float distance = -1.0f;
+        if (col.origin.pos) {
+            float d = head.sub(*col.origin.pos).length();
+            if (std::isfinite(d)) {
+                distance = d;
+            }
+        }
+        entity.distance = distance;
+        col.entities.push_back(entity);
+        vlog(fmt("[ai] 0x%llX dummy=1 hp=%d/%d dist=%.2f name=\"%s\"",
+                 static_cast<unsigned long long>(pawn), hp, max, distance, entity.name.c_str()));
     }
 
     std::vector<Vec3> camera_refs;

@@ -101,14 +101,6 @@ public:
 private:
     std::optional<Quat> original_;
     std::optional<Quat> written_;
-    std::optional<Quat> original_camera_;
-    uint64_t lock_addr_ = 0;
-    uint32_t lock_original_ = 0;
-    uint64_t lock_ptr_addr_ = 0;
-    uint64_t lock_saved_ptr_ = 0;
-    uint32_t lock_saved_value_ = 0;
-    int lock_kind_ = 0; // 0 none, 1 bitarray OR, 2 raw, 3 hash, 4 borrowed bitarray, 5 already
-    bool lock_tried_ = false;
     bool wrote_once_ = false;
 };
 

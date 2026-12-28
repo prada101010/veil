@@ -56,15 +56,6 @@ std::optional<Quat> read_quat_at(const ProcessMem &mem, uint64_t addr) {
     return q.normalized();
 }
 
-bool write_quat_at(ProcessMem &mem, uint64_t addr, const Quat &q) {
-    auto normalized = q.normalized();
-    if (!normalized) {
-        return false;
-    }
-    float f[4] = {normalized->x, normalized->y, normalized->z, normalized->w};
-    return mem.write(addr, f, sizeof(f));
-}
-
 } // namespace
 
 FireSnapshot FireSnapshot::capture(const ProcessMem &mem, uint64_t local) {
@@ -183,12 +174,56 @@ std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReade
         if (!aim_entity_eligible(entity, filter)) {
             continue;
         }
-        auto check = player_hit_part_position(mem, reader, entity.player, part, entity.root,
-                                              entity.head, false);
-        if (!check.world) {
+        std::optional<Vec3> part_pos;
+        std::optional<HeadHandle> handle;
+        if (entity.is_ai) {
+            float t = 0.7f;
+            switch (part) {
+                case HitPart::Head:
+                case HitPart::Neck:
+                    t = 1.0f;
+                    break;
+                case HitPart::Chest:
+                    t = 0.72f;
+                    break;
+                case HitPart::Hips:
+                    t = 0.5f;
+                    break;
+                case HitPart::LeftArm:
+                case HitPart::LeftForeArm:
+                case HitPart::RightArm:
+                case HitPart::RightForeArm:
+                case HitPart::LeftHand:
+                case HitPart::RightHand:
+                case HitPart::LeftClav:
+                case HitPart::RightClav:
+                    t = 0.7f;
+                    break;
+                case HitPart::LeftUpLeg:
+                case HitPart::LeftLeg:
+                case HitPart::RightUpLeg:
+                case HitPart::RightLeg:
+                    t = 0.3f;
+                    break;
+                case HitPart::LeftFoot:
+                case HitPart::RightFoot:
+                    t = 0.08f;
+                    break;
+                default:
+                    t = 0.7f;
+                    break;
+            }
+            part_pos = entity.root.add(entity.head.sub(entity.root).scale(t));
+        } else {
+            auto check = player_hit_part_position(mem, reader, entity.player, part, entity.root,
+                                                  entity.head, false);
+            part_pos = check.world;
+            handle = check.handle;
+        }
+        if (!part_pos) {
             continue;
         }
-        Vec3 dir = check.world->sub(origin);
+        Vec3 dir = part_pos->sub(origin);
         float distance = dir.length();
         auto dir_norm = dir.normalized();
         if (!std::isfinite(distance) || !dir_norm) {
@@ -215,11 +250,11 @@ std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReade
         if (better) {
             AimTarget target;
             target.player = entity.player;
-            target.position = *check.world;
+            target.position = *part_pos;
             target.rotation = *rotation;
             target.angle_rad = angle;
             target.distance = distance;
-            target.handle = check.handle;
+            target.handle = handle;
             best = target;
         }
     }
@@ -242,109 +277,6 @@ bool SilentAimWriter::apply(ProcessMem &mem, uint64_t local, const Quat &rotatio
         written_ = *normalized;
         return true;
     }
-    if (!original_camera_) {
-        original_camera_ = read_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION);
-    }
-    if (!lock_tried_) {
-        lock_tried_ = true;
-        uint64_t lock_obj = 0;
-        if (mem.read_u64(local + OFF_LOCK_CAMERA_ROTATION, lock_obj) &&
-            is_user_ptr(lock_obj)) {
-            bool already_active = false;
-            uint64_t bit_ptr = 0;
-            if (mem.read_u64(lock_obj + 0x10, bit_ptr) && is_user_ptr(bit_ptr)) {
-                uint32_t value = 0, mode = 0;
-                if (mem.read_u32(bit_ptr + 0x10, value) &&
-                    mem.read_u32(bit_ptr + 0x18, mode)) {
-                    if (mode == 1) {
-                        if (value != 0) {
-                            already_active = true;
-                        } else {
-                            uint32_t one = 1;
-                            if (mem.write(bit_ptr + 0x10, &one, sizeof(one))) {
-                                lock_addr_ = bit_ptr + 0x10;
-                                lock_original_ = value;
-                                lock_kind_ = 1;
-                            }
-                        }
-                    } else if (mode == 0) {
-                        if (value == 0xFFFFFFFFu) {
-                            already_active = true;
-                        } else {
-                            uint32_t all = 0xFFFFFFFFu;
-                            if (mem.write(bit_ptr + 0x10, &all, sizeof(all))) {
-                                lock_addr_ = bit_ptr + 0x10;
-                                lock_original_ = value;
-                                lock_kind_ = 2;
-                            }
-                        }
-                    }
-                }
-            }
-            if (already_active && lock_kind_ == 0) {
-                lock_kind_ = 5;
-            }
-            if (lock_kind_ == 0) {
-                uint64_t hash_ptr = 0;
-                if (mem.read_u64(lock_obj + 0x18, hash_ptr) && is_user_ptr(hash_ptr)) {
-                    int32_t count = 0;
-                    if (mem.read_i32(hash_ptr + 0x20, count)) {
-                        if (count > 0) {
-                            lock_kind_ = 5;
-                        } else {
-                            int32_t one = 1;
-                            if (mem.write(hash_ptr + 0x20, &one, sizeof(one))) {
-                                lock_addr_ = hash_ptr + 0x20;
-                                lock_original_ = static_cast<uint32_t>(count);
-                                lock_kind_ = 3;
-                            }
-                        }
-                    }
-                }
-            }
-            if (lock_kind_ == 0) {
-                // Borrow an existing BitArrayBoolean (visibility flag) as a valid
-                // lock object if the game has not allocated the lock's own one yet.
-                for (uint64_t field_off : {OFF_VISIBLE_ARRAY_A, OFF_VISIBLE_ARRAY_B,
-                                           OFF_VISIBLE_ARRAY_C}) {
-                    uint64_t borrowed = 0;
-                    if (!mem.read_u64(local + field_off, borrowed) ||
-                        !is_user_ptr(borrowed)) {
-                        continue;
-                    }
-                    uint32_t value = 0, mode = 0;
-                    if (!mem.read_u32(borrowed + 0x10, value) ||
-                        !mem.read_u32(borrowed + 0x18, mode)) {
-                        continue;
-                    }
-                    uint32_t forced = 0;
-                    if (mode == 1) {
-                        forced = 1;
-                    } else if (mode == 0) {
-                        forced = 0xFFFFFFFFu;
-                    } else {
-                        continue;
-                    }
-                    uint64_t old_ptr = 0;
-                    mem.read_u64(lock_obj + 0x10, old_ptr);
-                    if (mem.write(lock_obj + 0x10, &borrowed, sizeof(borrowed)) &&
-                        mem.write(borrowed + 0x10, &forced, sizeof(forced))) {
-                        lock_addr_ = borrowed + 0x10;
-                        lock_original_ = forced;
-                        lock_ptr_addr_ = lock_obj + 0x10;
-                        lock_saved_ptr_ = old_ptr;
-                        lock_saved_value_ = value;
-                        lock_kind_ = 4;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    // Keep visual/camera aux aim rotation fixed while firing uses aim rotation.
-    if (original_camera_) {
-        write_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION, *original_camera_);
-    }
     if (!write_aim(mem, local, *normalized)) {
         return false;
     }
@@ -357,28 +289,9 @@ void SilentAimWriter::release(ProcessMem &mem, uint64_t local) {
     if (original_ && written_) {
         auto current = current_aim(mem, local);
         if (current && quat_close(*current, *written_, 0.999f)) {
-            write_aim(mem, local, *original_);
+            auto visual = read_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION);
+            write_aim(mem, local, visual ? *visual : *original_);
         }
-    }
-    if (original_camera_) {
-        write_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION, *original_camera_);
-    }
-    if (lock_kind_ == 1 && lock_addr_) {
-        uint32_t value = 0;
-        if (mem.read_u32(lock_addr_, value)) {
-            value &= ~1u;
-            mem.write(lock_addr_, &value, sizeof(value));
-        }
-    } else if (lock_kind_ == 2 && lock_addr_) {
-        uint32_t value = lock_original_;
-        mem.write(lock_addr_, &value, sizeof(value));
-    } else if (lock_kind_ == 3 && lock_addr_) {
-        int32_t value = static_cast<int32_t>(lock_original_);
-        mem.write(lock_addr_, &value, sizeof(value));
-    } else if (lock_kind_ == 4 && lock_ptr_addr_ && lock_addr_) {
-        uint32_t value = lock_saved_value_;
-        mem.write(lock_addr_, &value, sizeof(value));
-        mem.write(lock_ptr_addr_, &lock_saved_ptr_, sizeof(lock_saved_ptr_));
     }
     reset();
 }
@@ -386,14 +299,6 @@ void SilentAimWriter::release(ProcessMem &mem, uint64_t local) {
 void SilentAimWriter::reset() {
     original_.reset();
     written_.reset();
-    original_camera_.reset();
-    lock_addr_ = 0;
-    lock_original_ = 0;
-    lock_ptr_addr_ = 0;
-    lock_saved_ptr_ = 0;
-    lock_saved_value_ = 0;
-    lock_kind_ = 0;
-    lock_tried_ = false;
     wrote_once_ = false;
 }
 

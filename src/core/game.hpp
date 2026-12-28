@@ -48,6 +48,19 @@ constexpr uint64_t OFF_MATCH_LIST_B = 0x160;
 constexpr uint64_t OFF_MATCH_LIST_C = 0x580;
 constexpr uint64_t OFF_MATCH_HASHSET = 0x668;
 constexpr uint64_t OFF_MATCH_PLAYER = 0x680;
+constexpr uint64_t OFF_MATCH_DICT_AI = 0x168;
+
+// NetworkAIPawn (training dummies / bots) field + method RVAs.
+constexpr uint64_t OFF_AI_PLAYER_ID = 0xB0;
+constexpr uint64_t OFF_AI_TEAM_INDEX = 0xC8;
+constexpr uint64_t OFF_AI_NODE_A = 0xE8;
+constexpr uint64_t OFF_AI_NODE_B = 0xF0;
+constexpr uint64_t OFF_AI_TRANSFORM = 0x228;
+constexpr uint64_t OFF_AI_NAME = 0x208;
+constexpr uint64_t RVA_AI_GET_HEAD_TF = 0x7F887EC;
+constexpr uint64_t RVA_AI_GET_HIP_TF = 0x7F888D4;
+constexpr uint64_t RVA_AI_GET_MAX_HP = 0x7F88BB8;
+constexpr uint64_t RVA_AI_GET_CUR_HP = 0x7F88C00;
 
 constexpr uint64_t OFF_PLAYER_TEAM_INDEX = 0x4A8;
 constexpr uint64_t OFF_PLAYER_ID = 0x480;
@@ -237,6 +250,7 @@ struct GameState {
 
 struct PlayerCandidates {
     std::vector<uint64_t> players;
+    std::vector<uint64_t> ai_pawns;
     std::vector<std::string> notes;
 };
 
@@ -296,6 +310,7 @@ struct SkillState {
 
 struct EspEntity {
     uint64_t player = 0;
+    bool is_ai = false;
     std::string name;
     std::string weapon;
     Vec3 head;
@@ -366,6 +381,7 @@ std::optional<Vec3> resolve_head_handle(const ProcessMem &mem, TransformReader &
 AimOrigin aim_origin(const ProcessMem &mem, TransformReader &reader, uint64_t local,
                      const std::optional<Vec3> &root);
 std::optional<Quat> current_aim(const ProcessMem &mem, uint64_t local);
+std::optional<Quat> current_visual_aim(const ProcessMem &mem, uint64_t local);
 bool write_aim(ProcessMem &mem, uint64_t local, const Quat &rotation);
 
 std::optional<std::string> read_il2cpp_string(const Memory &mem, uint64_t managed);
