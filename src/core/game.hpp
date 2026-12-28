@@ -121,7 +121,7 @@ constexpr uint64_t RVA_GET_HAND_BONE_LEFT = 0x73A25D8;
 constexpr uint64_t RVA_GET_HAND_BONE_RIGHT = 0x73A2720;
 constexpr uint64_t RVA_GET_NECK_BONE = 0x73A2868;
 
-constexpr uint64_t OFF_CURRENT_AIM_ROTATION = 0x1C9C;
+constexpr uint64_t OFF_CURRENT_AIM_ROTATION = 0x68C;
 constexpr uint64_t RVA_GET_GAME_CAMERA = 0x74B0158;
 constexpr uint64_t RVA_GET_NICKNAME = 0x7219684;
 constexpr uint64_t RVA_GET_ACTIVE_WEAPON = 0x72007C0;
@@ -366,8 +366,10 @@ std::optional<std::string> read_il2cpp_string(const Memory &mem, uint64_t manage
 std::string read_player_name(const ProcessMem &mem, uint64_t player, std::string *source = nullptr);
 std::string read_player_weapon(const ProcessMem &mem, uint64_t player,
                                std::string *source = nullptr);
-CameraMatrix resolve_camera(const ProcessMem &mem, const TransformReader &reader,
-                            uint64_t match_game, std::string *note = nullptr);
+CameraMatrix resolve_camera(const ProcessMem &mem, TransformReader &reader,
+                            uint64_t match_game, uint64_t local_player = 0,
+                            const std::vector<Vec3> &references = {},
+                            std::string *note = nullptr);
 
 EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const GameState &state,
                           TransformReader &reader, bool verbose = false,

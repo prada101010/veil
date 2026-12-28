@@ -362,8 +362,9 @@ std::string trim_ascii(const std::string &in) {
     return in.substr(begin, end - begin);
 }
 
-bool try_managed_camera(const ProcessMem &mem, const TransformReader &reader, uint64_t managed,
-                        const std::string &label, uint64_t field_offset, CameraMatrix &out,
+bool try_managed_camera(const ProcessMem &mem, TransformReader &reader, uint64_t managed,
+                        const std::string &label, uint64_t field_offset, uint64_t local_player,
+                        const std::vector<Vec3> &references, CameraMatrix &out,
                         std::string &why) {
     if (!is_user_ptr(managed) || (managed & 7) != 0) {
         why = fmt("%s: pointer camera invalid (0x%llX)", label.c_str(),
@@ -376,28 +377,250 @@ bool try_managed_camera(const ProcessMem &mem, const TransformReader &reader, ui
                   static_cast<unsigned long long>(managed));
         return false;
     }
-    std::array<uint64_t, 2> offsets = {OFF_CAMERA_MATRIX_202X, OFF_CAMERA_MATRIX_UNITY6};
-    auto layout = reader.layout();
-    if (layout && *layout == UNITY_6_LAYOUT) {
-        offsets = {OFF_CAMERA_MATRIX_UNITY6, OFF_CAMERA_MATRIX_202X};
-    }
-    for (uint64_t off : offsets) {
-        float matrix[16]{};
-        if (mem.read(*native + off, matrix, sizeof(matrix)) && valid_view_proj(matrix)) {
-            out.valid = true;
-            std::memcpy(out.m, matrix, sizeof(matrix));
-            out.managed_camera = managed;
-            out.native_camera = *native;
-            out.field_offset = field_offset;
-            out.matrix_offset = off;
-            out.source = fmt("%s/%s+0x%llX", label.c_str(), reader.layout_name(),
-                             static_cast<unsigned long long>(off));
-            return true;
+
+    std::vector<uint8_t> block;
+    size_t block_size = 0;
+    for (size_t sz : {size_t{0x800}, size_t{0x400}, size_t{0x200}, size_t{0x100}}) {
+        std::vector<uint8_t> tmp(sz);
+        if (mem.read(*native, tmp.data(), sz)) {
+            block = std::move(tmp);
+            block_size = sz;
+            break;
         }
     }
-    why = fmt("%s: native camera 0x%llX tidak punya matriks view-proj valid di +0x100/+0xF0",
-              label.c_str(), static_cast<unsigned long long>(*native));
-    return false;
+    auto load_at = [&](uint64_t off, float m[16]) -> bool {
+        if (off == 0 && block_size >= 64) {
+            std::memcpy(m, block.data(), 64);
+            return true;
+        }
+        if (block_size >= 64 && off <= UINT64_MAX - 64 && off + 64 <= block_size) {
+            std::memcpy(m, block.data() + static_cast<size_t>(off), 64);
+            return true;
+        }
+        if (off > UINT64_MAX - 64 || *native > UINT64_MAX - off) {
+            return false;
+        }
+        return mem.read(*native + off, m, 64);
+    };
+
+    struct MatrixCandidate {
+        uint64_t offset = 0;
+        std::array<float, 16> m{};
+    };
+    std::vector<MatrixCandidate> projections;
+    auto add_projection = [&](uint64_t off, const float m[16]) {
+        if (!looks_like_projection(m)) {
+            return;
+        }
+        for (const auto &c : projections) {
+            if (std::memcmp(c.m.data(), m, 64) == 0) {
+                return;
+            }
+        }
+        if (projections.size() >= 8) {
+            return;
+        }
+        MatrixCandidate c;
+        c.offset = off;
+        std::memcpy(c.m.data(), m, 64);
+        projections.push_back(c);
+    };
+    const uint64_t known_offsets[] = {OFF_CAMERA_MATRIX_202X, OFF_CAMERA_MATRIX_UNITY6, 0x140,
+                                      0x180, 0xC0, 0x80, 0x40, 0x0};
+    for (uint64_t off : known_offsets) {
+        float m[16]{};
+        if (load_at(off, m)) {
+            add_projection(off, m);
+        }
+    }
+    if (block_size >= 64) {
+        for (uint64_t off = 0; off + 64 <= block_size; off += 8) {
+            float m[16]{};
+            std::memcpy(m, block.data() + static_cast<size_t>(off), 64);
+            add_projection(off, m);
+        }
+    }
+
+    struct ViewCandidate {
+        std::string source;
+        std::array<float, 16> m{};
+        int priority = 0;
+    };
+    std::vector<ViewCandidate> views;
+    auto add_view = [&](const float m[16], const std::string &source, int priority) {
+        if (!looks_like_rigid_affine(m)) {
+            return;
+        }
+        for (const auto &v : views) {
+            if (std::memcmp(v.m.data(), m, 64) == 0) {
+                return;
+            }
+        }
+        if (views.size() >= 16) {
+            return;
+        }
+        ViewCandidate v;
+        v.source = source;
+        std::memcpy(v.m.data(), m, 64);
+        v.priority = priority;
+        views.push_back(std::move(v));
+    };
+
+    if (local_player && is_user_ptr(local_player)) {
+        if (auto tf = mem_u64(mem, local_player + OFF_MAIN_CAMERA_TRANSFORM)) {
+            if (is_user_ptr(*tf)) {
+                if (auto native_tf = managed_to_native(mem, *tf)) {
+                    if (auto pose = reader.world_pose(mem, *native_tf)) {
+                        float view[16]{};
+                        if (view_matrix_from_pose(pose->position, pose->rotation, view)) {
+                            add_view(view, "pose:MainCameraTransform", 3);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (block_size >= 64) {
+        for (uint64_t off = 0; off + 64 <= block_size; off += 8) {
+            float m[16]{};
+            std::memcpy(m, block.data() + static_cast<size_t>(off), 64);
+            if (!looks_like_rigid_affine(m)) {
+                continue;
+            }
+            add_view(m, fmt("scanView+0x%llX", static_cast<unsigned long long>(off)), 2);
+            float inv[16]{};
+            if (invert_rigid_matrix(m, inv)) {
+                add_view(inv, fmt("scanInv+0x%llX", static_cast<unsigned long long>(off)), 2);
+            }
+        }
+    }
+
+    std::vector<MatrixCandidate> raw;
+    auto add_raw = [&](uint64_t off, const float m[16]) {
+        if (!valid_view_proj(m) || looks_like_projection(m) || looks_like_rigid_affine(m)) {
+            return;
+        }
+        for (const auto &c : raw) {
+            if (std::memcmp(c.m.data(), m, 64) == 0) {
+                return;
+            }
+        }
+        if (raw.size() >= 8) {
+            return;
+        }
+        MatrixCandidate c;
+        c.offset = off;
+        std::memcpy(c.m.data(), m, 64);
+        raw.push_back(c);
+    };
+    for (uint64_t off : {OFF_CAMERA_MATRIX_202X, OFF_CAMERA_MATRIX_UNITY6}) {
+        float m[16]{};
+        if (load_at(off, m)) {
+            add_raw(off, m);
+        }
+    }
+    if (views.empty() && block_size >= 64) {
+        for (uint64_t off = 0; off + 64 <= block_size; off += 8) {
+            float m[16]{};
+            std::memcpy(m, block.data() + static_cast<size_t>(off), 64);
+            add_raw(off, m);
+        }
+    }
+
+    auto score_vp = [&](const float vp[16]) -> int {
+        if (!valid_view_proj(vp)) {
+            return -1000000;
+        }
+        int front = 0;
+        int on_screen = 0;
+        for (const auto &p : references) {
+            float cx = vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12];
+            float cy = vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13];
+            float cw = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15];
+            if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cw)) {
+                continue;
+            }
+            if (cw <= 0.05f) {
+                continue;
+            }
+            ++front;
+            float nx = cx / cw;
+            float ny = cy / cw;
+            if (std::isfinite(nx) && std::isfinite(ny) && std::fabs(nx) <= 1.4f &&
+                std::fabs(ny) <= 1.4f) {
+                ++on_screen;
+            }
+        }
+        return on_screen * 8 + front * 2;
+    };
+
+    bool have_best = false;
+    int best_score = -1;
+    int best_priority = -1;
+    std::array<float, 16> best_m{};
+    std::string best_source;
+    uint64_t best_matrix_offset = 0;
+    auto consider = [&](const float vp[16], int priority, uint64_t matrix_offset,
+                        const std::string &source) {
+        int score = score_vp(vp);
+        if (score < 0) {
+            return;
+        }
+        if (!have_best || score > best_score ||
+            (score == best_score && priority > best_priority)) {
+            have_best = true;
+            best_score = score;
+            best_priority = priority;
+            std::memcpy(best_m.data(), vp, 64);
+            best_source = source;
+            best_matrix_offset = matrix_offset;
+        }
+    };
+
+    for (const auto &p : projections) {
+        for (const auto &v : views) {
+            float vp[16]{};
+            multiply_matrix4(p.m.data(), v.m.data(), vp);
+            if (!valid_view_proj(vp)) {
+                continue;
+            }
+            std::string src = fmt("P+0x%llX*%s", static_cast<unsigned long long>(p.offset),
+                                  v.source.c_str());
+            consider(vp, v.priority, p.offset, src);
+        }
+    }
+    for (const auto &r : raw) {
+        consider(r.m.data(), 1, r.offset,
+                 fmt("raw+0x%llX", static_cast<unsigned long long>(r.offset)));
+    }
+    if (!have_best && views.empty() && !projections.empty()) {
+        // Legacy fallback: projection-only matrix (FOV still usable even if view
+        // matrix/pose is unavailable).
+        have_best = true;
+        best_score = score_vp(projections[0].m.data());
+        best_priority = 0;
+        best_m = projections[0].m;
+        best_matrix_offset = projections[0].offset;
+        best_source = fmt("Pfallback+0x%llX",
+                          static_cast<unsigned long long>(projections[0].offset));
+    }
+
+    if (!have_best) {
+        why = fmt("%s: native camera 0x%llX tidak ada view-proj valid (proj=%zu view=%zu raw=%zu "
+                  "block=0x%zx refs=%zu)",
+                  label.c_str(), static_cast<unsigned long long>(*native), projections.size(),
+                  views.size(), raw.size(), block_size, references.size());
+        return false;
+    }
+
+    out.valid = true;
+    std::memcpy(out.m, best_m.data(), sizeof(out.m));
+    out.managed_camera = managed;
+    out.native_camera = *native;
+    out.field_offset = field_offset;
+    out.matrix_offset = best_matrix_offset;
+    out.source = label + "/" + best_source;
+    return true;
 }
 
 struct CommandResult {
@@ -1003,11 +1226,11 @@ std::optional<uint64_t> pri_value_addr(const Memory &mem, uint64_t player, uint3
     }
     if (*max_count <= 0 || *datas_len <= 0 || var_id >= static_cast<uint32_t>(*max_count) ||
         var_id >= static_cast<uint32_t>(*datas_len)) {
-        return 0;
+        return std::nullopt;
     }
     auto elem = mem_u64(mem, *datas + OFF_ARRAY_DATA + static_cast<uint64_t>(var_id) * 8);
     if (!elem || !is_user_ptr(*elem)) {
-        return 0;
+        return std::nullopt;
     }
     return *elem + OFF_PRI_DATA_VALUE;
 }
@@ -1773,8 +1996,15 @@ std::string read_player_name(const ProcessMem &mem, uint64_t player, std::string
 std::string read_player_weapon(const ProcessMem &mem, uint64_t player, std::string *source) {
     uint64_t weapon = 0;
     std::string weapon_source;
+    if (auto holder = mem_u64(mem, player + OFF_ACTIVE_UI_SIGHTING_WEAPON)) {
+        if (is_user_ptr(*holder) && (*holder & 7) == 0) {
+            weapon = *holder;
+            weapon_source = "ActiveUISightingWeapon@0x678";
+        }
+    }
     EmuOutcome out;
-    if (call_method(mem, RVA_GET_ACTIVE_WEAPON, {player}, MAX_PLAYER_METHOD_STEPS, out) &&
+    if (!weapon &&
+        call_method(mem, RVA_GET_ACTIVE_WEAPON, {player}, MAX_PLAYER_METHOD_STEPS, out) &&
         is_user_ptr(out.x0) && (out.x0 & 7) == 0) {
         weapon = out.x0;
         weapon_source = "GetActiveWeapon";
@@ -1784,14 +2014,6 @@ std::string read_player_weapon(const ProcessMem &mem, uint64_t player, std::stri
         is_user_ptr(out.x0) && (out.x0 & 7) == 0) {
         weapon = out.x0;
         weapon_source = "GetWeaponOnHand";
-    }
-    if (!weapon) {
-        uint64_t holder = 0;
-        if (mem.read_u64(player + OFF_ACTIVE_UI_SIGHTING_WEAPON, holder) &&
-            is_user_ptr(holder) && (holder & 7) == 0) {
-            weapon = holder;
-            weapon_source = "ActiveUISightingWeapon@0x678";
-        }
     }
     if (!weapon) {
         if (source) *source = "weapon:unavailable";
@@ -1821,8 +2043,9 @@ std::string read_player_weapon(const ProcessMem &mem, uint64_t player, std::stri
     return {};
 }
 
-CameraMatrix resolve_camera(const ProcessMem &mem, const TransformReader &reader,
-                            uint64_t match_game, std::string *note) {
+CameraMatrix resolve_camera(const ProcessMem &mem, TransformReader &reader,
+                            uint64_t match_game, uint64_t local_player,
+                            const std::vector<Vec3> &references, std::string *note) {
     CameraMatrix result;
     uint64_t manager = 0;
     if (!mem.read_u64(match_game + OFF_MATCH_GAME_CAMERA_MANAGER, manager) ||
@@ -1864,8 +2087,8 @@ CameraMatrix resolve_camera(const ProcessMem &mem, const TransformReader &reader
         if (candidate.first == "field@0x20") field_offset = OFF_CAMERA_FIELD_A;
         if (candidate.first == "field@0x28") field_offset = OFF_CAMERA_FIELD_B;
         std::string why;
-        if (try_managed_camera(mem, reader, managed, candidate.first, field_offset, result,
-                               why)) {
+        if (try_managed_camera(mem, reader, managed, candidate.first, field_offset,
+                               local_player, references, result, why)) {
             if (note) *note = result.source;
             return result;
         }
@@ -1973,10 +2196,17 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
                      static_cast<unsigned long long>(player)));
             hp = 0;
         } else if (*life.cur_hp <= 0) {
-            col.dead_or_knocked++;
-            vlog(fmt("[player] 0x%llX dead (hp=%d) -> skip",
-                     static_cast<unsigned long long>(player), *life.cur_hp));
-            continue;
+            if (life.is_dead.has_value() && !*life.is_dead) {
+                col.life_unknown++;
+                vlog(fmt("[player] 0x%llX hp=0 tapi IsDead=0 -> tetap tampil",
+                         static_cast<unsigned long long>(player)));
+                hp = 0;
+            } else {
+                col.dead_or_knocked++;
+                vlog(fmt("[player] 0x%llX dead (hp=%d) -> skip",
+                         static_cast<unsigned long long>(player), *life.cur_hp));
+                continue;
+            }
         } else {
             hp = *life.cur_hp;
         }
@@ -2054,8 +2284,19 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
                  distance));
     }
 
+    std::vector<Vec3> camera_refs;
+    for (const auto &entity : col.entities) {
+        camera_refs.push_back(entity.head);
+        if (camera_refs.size() >= 4) {
+            break;
+        }
+    }
+    if (col.local_root) {
+        camera_refs.push_back(*col.local_root);
+    }
     std::string camera_note;
-    col.camera = resolve_camera(mem, reader, state.match_game, &camera_note);
+    col.camera = resolve_camera(mem, reader, state.match_game, state.local_player, camera_refs,
+                                &camera_note);
     if (col.camera.valid) {
         vlog(fmt("[camera] valid managed=0x%llX native=0x%llX source=%s",
                  static_cast<unsigned long long>(col.camera.managed_camera),

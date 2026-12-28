@@ -277,42 +277,50 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             next_state_refresh = now + STATE_REFRESH;
             std::optional<GameState> next;
             std::string err;
+            bool refreshed = true;
             if (!resolve_state(*mem, static_info, next, err)) {
                 ++state_errors;
-                release_aim();
-                reset_match_cache();
-                state.reset();
                 if (state_errors >= 5) {
+                    release_aim();
+                    reset_match_cache();
+                    state.reset();
                     log_line("state tidak terbaca, hubung ulang: " + err);
                     mem.reset();
                     have_static = false;
                     state_errors = 0;
                     continue;
                 }
-                Snapshot snap;
-                snap.connected = true;
-                snap.status = "State game belum terbaca: " + err;
-                publish(shared, std::move(snap));
-                if (!g_running.load()) {
-                    break;
+                if (!state) {
+                    Snapshot snap;
+                    snap.connected = true;
+                    snap.status = "State game belum terbaca: " + err;
+                    publish(shared, std::move(snap));
+                    if (!g_running.load()) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    continue;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                continue;
-            }
-            state_errors = 0;
-            if (next) {
-                if (!state || state->local_player != next->local_player) {
-                    release_aim();
-                    reset_match_cache();
-                }
-                state = *next;
+                // Transient read error: keep last match snapshot to avoid FOV/ESP flicker.
+                refreshed = false;
             } else {
-                if (state) {
-                    release_aim();
-                    reset_match_cache();
-                    log_line("match selesai/tidak aktif; fitur dimatikan otomatis");
+                state_errors = 0;
+            }
+            if (refreshed) {
+                if (next) {
+                    if (!state || state->local_player != next->local_player) {
+                        release_aim();
+                        reset_match_cache();
+                    }
+                    state = *next;
+                } else {
+                    if (state) {
+                        release_aim();
+                        reset_match_cache();
+                        log_line("match selesai/tidak aktif; fitur dimatikan otomatis");
+                    }
+                    state.reset();
                 }
-                state.reset();
             }
         }
 
@@ -389,9 +397,14 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                     auto origin = aim_origin(*mem, reader, state->local_player,
                                              last_col.local_root);
                     if (origin.pos) {
+                        AimEntityFilter filter;
+                        filter.ignore_morse = options.aim_ignore_morse.load();
+                        filter.ignore_wukong = options.aim_ignore_wukong.load();
+                        filter.ignore_orion = options.aim_ignore_orion.load();
                         aim_target = select_aim_target(
                             *mem, reader, last_col.entities, *origin.pos, *aim_base,
-                            options.aim_fov.load(), hit_part_at(options.aim_part.load()));
+                            options.aim_fov.load(), hit_part_at(options.aim_part.load()),
+                            filter);
                     } else {
                         aim_target.reset();
                     }
@@ -544,6 +557,10 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
             ImGui::Separator();
             menu_checkbox("Hanya terlihat", options.visible_only);
             menu_checkbox("Abaikan knockdown", options.ignore_knockdown);
+            ImGui::Separator();
+            menu_checkbox("Abaikan Morse", options.esp_ignore_morse);
+            menu_checkbox("Abaikan Wukong", options.esp_ignore_wukong);
+            menu_checkbox("Abaikan Orion", options.esp_ignore_orion);
             ImGui::TextDisabled("Team check ESP: selalu aktif");
             ImGui::EndTabItem();
         }
@@ -573,8 +590,12 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
                 }
                 ImGui::EndCombo();
             }
+            ImGui::Separator();
+            menu_checkbox("Abaikan Morse", options.aim_ignore_morse);
+            menu_checkbox("Abaikan Wukong", options.aim_ignore_wukong);
+            menu_checkbox("Abaikan Orion", options.aim_ignore_orion);
             ImGui::EndDisabled();
-            ImGui::TextDisabled("Team check, visible, ignore knock, ignore Morse: aktif");
+            ImGui::TextDisabled("Team check, visible, ignore knock: aktif");
             ImGui::TextDisabled("Aim aktif hanya selama match");
             ImGui::EndTabItem();
         }
@@ -615,8 +636,20 @@ void render_esp(const Snapshot &snap, EspOptions &options, const DisplayInfo &di
     const bool esp_enabled = options.esp_enabled.load();
     const bool ignore_knockdown = options.ignore_knockdown.load();
     const bool visible_only = options.visible_only.load();
+    const bool ignore_morse = options.esp_ignore_morse.load();
+    const bool ignore_wukong = options.esp_ignore_wukong.load();
+    const bool ignore_orion = options.esp_ignore_orion.load();
     auto passes_filter = [&](const EspEntity &e) {
         if (ignore_knockdown && e.knocked) {
+            return false;
+        }
+        if (ignore_morse && e.in_stealth) {
+            return false;
+        }
+        if (ignore_wukong && e.wearing_camouflage) {
+            return false;
+        }
+        if (ignore_orion && e.in_skill_transform) {
             return false;
         }
         if (visible_only && !e.visible && !e.in_skill_transform && !e.wearing_camouflage) {

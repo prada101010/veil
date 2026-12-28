@@ -53,13 +53,17 @@ FireSnapshot FireSnapshot::capture(const ProcessMem &mem, uint64_t local) {
         read_u32_field(mem, local + OFF_CALL_SET_AIM_ROTATION_COUNT);
     snap.next_fire_action_from_aux_button =
         read_bool_field(mem, local + OFF_NEXT_FIRE_ACTION_FROM_AUX_BUTTON);
+    snap.last_start_fire_time = read_finite_f32_field(mem, local + OFF_LAST_START_FIRE_TIME);
+    snap.is_prepare_attack = read_bool_field(mem, local + OFF_IS_PREPARE_ATTACK);
 
     EmuOutcome out;
-    if (call_method(mem, RVA_GET_LAST_START_FIRE_TIME, {local}, FIRE_METHOD_STEPS, out) &&
+    if (!snap.last_start_fire_time &&
+        call_method(mem, RVA_GET_LAST_START_FIRE_TIME, {local}, FIRE_METHOD_STEPS, out) &&
         std::isfinite(out.s0)) {
         snap.last_start_fire_time = out.s0;
     }
-    if (call_method(mem, RVA_GET_IS_PREPARE_ATTACK, {local}, FIRE_METHOD_STEPS, out)) {
+    if (!snap.is_prepare_attack &&
+        call_method(mem, RVA_GET_IS_PREPARE_ATTACK, {local}, FIRE_METHOD_STEPS, out)) {
         snap.is_prepare_attack = (out.x0 & 0xFF) != 0;
     }
     return snap;
@@ -113,14 +117,26 @@ void FireTracker::reset() {
     last_delta_ = FireDelta{};
 }
 
-bool aim_entity_eligible(const EspEntity &entity) {
-    return entity.visible && !entity.knocked && !entity.in_stealth;
+bool aim_entity_eligible(const EspEntity &entity, const AimEntityFilter &filter) {
+    if (!entity.visible || entity.knocked) {
+        return false;
+    }
+    if (filter.ignore_morse && entity.in_stealth) {
+        return false;
+    }
+    if (filter.ignore_wukong && entity.wearing_camouflage) {
+        return false;
+    }
+    if (filter.ignore_orion && entity.in_skill_transform) {
+        return false;
+    }
+    return true;
 }
 
 std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReader &reader,
                                            const std::vector<EspEntity> &entities,
                                            const Vec3 &origin, const Quat &aim, float fov_deg,
-                                           HitPart part) {
+                                           HitPart part, const AimEntityFilter &filter) {
     if (!origin.is_finite()) {
         return std::nullopt;
     }
@@ -134,9 +150,9 @@ std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReade
 
     std::optional<AimTarget> best;
     for (const auto &entity : entities) {
-        // Fail-closed: team check sudah dilakukan saat koleksi; visible check,
-        // ignore knock, dan ignore stealth Morse selalu aktif.
-        if (!aim_entity_eligible(entity)) {
+        // Fail-closed: team check sudah dilakukan saat koleksi; visible check dan
+        // ignore knock selalu aktif, filter skill mengikuti setelan menu.
+        if (!aim_entity_eligible(entity, filter)) {
             continue;
         }
         auto check = player_hit_part_position(mem, reader, entity.player, part, entity.root,

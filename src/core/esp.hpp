@@ -16,6 +16,13 @@ struct ProjectedPoint {
 };
 
 bool valid_view_proj(const float m[16]);
+bool looks_like_projection(const float m[16]);
+bool looks_like_rigid_affine(const float m[16]);
+bool invert_rigid_matrix(const float m[16], float out[16]);
+void multiply_matrix4(const float a[16], const float b[16], float out[16]);
+bool view_matrix_from_pose(const Vec3 &camera_pos, const Quat &camera_rot, float out[16]);
+bool compose_view_projection(const float projection[16], const Vec3 &camera_pos,
+                             const Quat &camera_rot, float out[16]);
 bool project_world(const float m[16], const Vec3 &world, float screen_width, float screen_height,
                    ProjectedPoint &out);
 float fov_circle_radius(const float m[16], float screen_width, float screen_height,

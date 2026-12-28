@@ -150,8 +150,8 @@ std::optional<uint64_t> managed_to_native(const Memory &mem, uint64_t managed) {
     return native;
 }
 
-std::optional<Vec3> world_position_with_layout(const Memory &mem, uint64_t native,
-                                               const TransformLayout &layout) {
+std::optional<TransformPose> world_pose_with_layout(const Memory &mem, uint64_t native,
+                                                    const TransformLayout &layout) {
     auto h = read_hierarchy(mem, native, layout);
     if (!h) {
         return std::nullopt;
@@ -161,6 +161,7 @@ std::optional<Vec3> world_position_with_layout(const Memory &mem, uint64_t nativ
         return std::nullopt;
     }
     Vec3 acc = self->translation;
+    Quat rot = self->rotation;
 
     uint64_t parent_addr = h->parent_indices + static_cast<uint64_t>(h->index) * 4;
     if (parent_addr < h->parent_indices) {
@@ -185,6 +186,11 @@ std::optional<Vec3> world_position_with_layout(const Memory &mem, uint64_t nativ
         if (!acc.is_finite()) {
             return std::nullopt;
         }
+        auto combined = pnode->rotation.mul(rot).normalized();
+        if (!combined) {
+            return std::nullopt;
+        }
+        rot = *combined;
         uint64_t next_addr = h->parent_indices + static_cast<uint64_t>(*parent) * 4;
         if (next_addr < h->parent_indices) {
             return std::nullopt;
@@ -196,10 +202,19 @@ std::optional<Vec3> world_position_with_layout(const Memory &mem, uint64_t nativ
         *parent = *next;
         ++depth;
     }
-    if (!acc.is_finite()) {
+    if (!acc.is_finite() || !rot.is_finite()) {
         return std::nullopt;
     }
-    return acc;
+    return TransformPose{acc, rot};
+}
+
+std::optional<Vec3> world_position_with_layout(const Memory &mem, uint64_t native,
+                                               const TransformLayout &layout) {
+    auto pose = world_pose_with_layout(mem, native, layout);
+    if (!pose) {
+        return std::nullopt;
+    }
+    return pose->position;
 }
 
 const char *TransformReader::layout_name() const {
@@ -209,28 +224,36 @@ const char *TransformReader::layout_name() const {
     return *layout_ == UNITY_202X_LAYOUT ? "unity-202x" : "unity-6";
 }
 
-std::optional<Vec3> TransformReader::world_position(const Memory &mem, uint64_t native) {
+std::optional<TransformPose> TransformReader::world_pose(const Memory &mem, uint64_t native) {
     if (!is_user_ptr(native)) {
         return std::nullopt;
     }
     if (layout_) {
-        if (auto p = world_position_with_layout(mem, native, *layout_)) {
+        if (auto p = world_pose_with_layout(mem, native, *layout_)) {
             return p;
         }
         TransformLayout other = (*layout_ == UNITY_202X_LAYOUT) ? UNITY_6_LAYOUT : UNITY_202X_LAYOUT;
-        if (auto p = world_position_with_layout(mem, native, other)) {
+        if (auto p = world_pose_with_layout(mem, native, other)) {
             layout_ = other;
             return p;
         }
         return std::nullopt;
     }
     for (const TransformLayout &candidate : {UNITY_202X_LAYOUT, UNITY_6_LAYOUT}) {
-        if (auto p = world_position_with_layout(mem, native, candidate)) {
+        if (auto p = world_pose_with_layout(mem, native, candidate)) {
             layout_ = candidate;
             return p;
         }
     }
     return std::nullopt;
+}
+
+std::optional<Vec3> TransformReader::world_position(const Memory &mem, uint64_t native) {
+    auto pose = world_pose(mem, native);
+    if (!pose) {
+        return std::nullopt;
+    }
+    return pose->position;
 }
 
 } // namespace esp

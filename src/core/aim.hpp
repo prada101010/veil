@@ -16,6 +16,8 @@ constexpr uint64_t OFF_CALL_SET_AIM_ROTATION_COUNT = 0x890;
 constexpr uint64_t OFF_LAST_SMART_FIRE_TIME = 0xEB8;
 constexpr uint64_t OFF_IS_LAST_SMART_FIRE = 0xEBC;
 constexpr uint64_t OFF_LAST_FIRE_BTN_DOWN_TIME = 0x19F4;
+constexpr uint64_t OFF_LAST_START_FIRE_TIME = 0x3F4;
+constexpr uint64_t OFF_IS_PREPARE_ATTACK = 0x8C8;
 
 using FireClock = std::chrono::steady_clock;
 
@@ -67,17 +69,23 @@ struct AimTarget {
     std::optional<HeadHandle> handle;
 };
 
-// Spek silent aim: hanya musuh terlihat, tidak knockdown, dan bukan Morse stealth.
-bool aim_entity_eligible(const EspEntity &entity);
+struct AimEntityFilter {
+    bool ignore_morse = true;
+    bool ignore_wukong = true;
+    bool ignore_orion = true;
+};
+
+// Silent aim: musuh harus terlihat dan tidak knockdown; filter skill bisa diatur.
+bool aim_entity_eligible(const EspEntity &entity, const AimEntityFilter &filter = {});
 
 // Memilih musuh terlihat (fail-closed), hidup, bukan tim, tidak knockdown,
-// dan tidak sedang stealth Morse dengan sudut terkecil dari arah bidik saat ini
-// pada hit part yang dipilih.
-// Team check, visible check, ignore knock, dan ignore Morse selalu aktif.
+// serta mengikuti filter skill (Morse/Wukong/Orion) dengan sudut terkecil dari
+// arah bidik saat ini pada hit part yang dipilih.
+// Team check, visible check, dan ignore knock selalu aktif untuk silent aim.
 std::optional<AimTarget> select_aim_target(const ProcessMem &mem, TransformReader &reader,
                                            const std::vector<EspEntity> &entities,
                                            const Vec3 &origin, const Quat &aim, float fov_deg,
-                                           HitPart part);
+                                           HitPart part, const AimEntityFilter &filter = {});
 
 // Menulis rotasi aim saat pelatuk terdeteksi lalu mengembalikan rotasi awal
 // ketika tembakan selesai atau match berakhir.

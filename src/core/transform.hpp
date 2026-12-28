@@ -68,6 +68,12 @@ struct Quat {
         Vec3 t = qv.cross(v).scale(2.0f);
         return v.add(t.scale(w)).add(qv.cross(t));
     }
+    Quat mul(const Quat &o) const {
+        return {w * o.x + x * o.w + y * o.z - z * o.y,
+                w * o.y - x * o.z + y * o.w + z * o.x,
+                w * o.z + x * o.y - y * o.x + z * o.w,
+                w * o.w - x * o.x - y * o.y - z * o.z};
+    }
     Vec3 forward() const { return rotate_vec({0.0f, 0.0f, 1.0f}); }
 
     static std::optional<Quat> look_rotation(const Vec3 &forward, const Vec3 &up);
@@ -92,14 +98,21 @@ inline constexpr TransformLayout UNITY_202X_LAYOUT{0x38, 0x40, 0x18, 0x20, 0x30}
 inline constexpr TransformLayout UNITY_6_LAYOUT{0x28, 0x30, 0x18, 0x20, 0x30};
 
 std::optional<uint64_t> managed_to_native(const Memory &mem, uint64_t managed);
+struct TransformPose {
+    Vec3 position;
+    Quat rotation;
+};
 std::optional<Vec3> world_position_with_layout(const Memory &mem, uint64_t native,
                                                const TransformLayout &layout);
+std::optional<TransformPose> world_pose_with_layout(const Memory &mem, uint64_t native,
+                                                    const TransformLayout &layout);
 
 class TransformReader {
 public:
     std::optional<TransformLayout> layout() const { return layout_; }
     const char *layout_name() const;
     std::optional<Vec3> world_position(const Memory &mem, uint64_t native);
+    std::optional<TransformPose> world_pose(const Memory &mem, uint64_t native);
     void reset() { layout_.reset(); }
 
 private:

@@ -366,7 +366,12 @@ int run_diag(const Config &cfg) {
     }
 
     std::string camera_note;
-    CameraMatrix camera = resolve_camera(mem, reader, state->match_game, &camera_note);
+    std::vector<Vec3> camera_refs;
+    if (local_root) {
+        camera_refs.push_back(local_root->first);
+    }
+    CameraMatrix camera = resolve_camera(mem, reader, state->match_game, state->local_player,
+                                         camera_refs, &camera_note);
     if (camera.valid) {
         std::printf("[camera] valid managed=0x%llX native=0x%llX source=%s\n",
                     static_cast<unsigned long long>(camera.managed_camera),

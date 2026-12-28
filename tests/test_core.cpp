@@ -446,6 +446,14 @@ void test_transform_hierarchy() {
         CHECK(std::fabs(pos->y - 0.0f) < 1e-3f);
         CHECK(std::fabs(pos->z + 2.0f) < 1e-3f);
     }
+    auto pose = reader.world_pose(mem, child);
+    CHECK(pose.has_value());
+    if (pose) {
+        CHECK(std::fabs(pose->position.x - 10.0f) < 1e-3f);
+        Vec3 dir = pose->rotation.rotate_vec({1.0f, 0.0f, 0.0f});
+        CHECK(std::fabs(dir.x) < 1e-3f);
+        CHECK(std::fabs(dir.z + 1.0f) < 1e-3f);
+    }
     CHECK(std::string(reader.layout_name()) == "unity-202x");
 
     // Unity 6 layout: state pointer at +0x28 and index at +0x30.
@@ -526,6 +534,31 @@ void test_projection() {
     CHECK(fov_circle_radius(identity_proj, 1920.0f, 1080.0f, NAN) == 0.0f);
     CHECK(fov_circle_radius(identity_proj, 0.0f, 1080.0f, 45.0f) == 0.0f);
     CHECK(fov_circle_radius(bad, 1920.0f, 1080.0f, 45.0f) == 0.0f);
+
+    // Real perspective projection combined with a camera pose has nonzero m[15].
+    float persp[16] = {};
+    persp[0] = 1.0f;
+    persp[5] = 1.0f;
+    persp[10] = 1.0f;
+    persp[11] = -1.0f;
+    CHECK(looks_like_projection(persp));
+    float view[16] = {};
+    CHECK(view_matrix_from_pose({0.0f, 0.0f, -10.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, view));
+    CHECK(looks_like_rigid_affine(view));
+    float inv[16] = {};
+    CHECK(invert_rigid_matrix(view, inv));
+    CHECK(std::fabs(inv[12]) < 1e-4f && std::fabs(inv[13]) < 1e-4f &&
+          std::fabs(inv[14] + 10.0f) < 1e-4f);
+    float vp[16] = {};
+    CHECK(compose_view_projection(persp, {0.0f, 0.0f, -10.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, vp));
+    CHECK(std::fabs(vp[15] - 10.0f) < 1e-4f);
+    CHECK(valid_view_proj(vp));
+    CHECK(project_world(vp, {1.0f, 0.0f, 0.0f}, 1920.0f, 1080.0f, out));
+    CHECK(std::fabs(out.x - 1056.0f) < 0.05f);
+    CHECK(std::fabs(out.y - 540.0f) < 0.05f);
+    CHECK(project_world(vp, {0.0f, 0.0f, 0.0f}, 1920.0f, 1080.0f, out));
+    CHECK(std::fabs(out.x - 960.0f) < 0.05f);
+    CHECK(std::fabs(out.y - 540.0f) < 0.05f);
 }
 
 void test_il2cpp_string() {
@@ -760,6 +793,15 @@ void test_direct_player_fields() {
     mem.put_u8(player + OFF_PLAYER_IS_PENDING_REVIVE, 0);
     life = read_player_life_fields(mem, player);
     CHECK(life.really_dead.value_or(false));
+
+    // Uninitialized PRI array must yield unknown CurHP, not a false dead player.
+    mem.put_u8(player + OFF_PLAYER_IS_DEAD, 0);
+    mem.put_u8(player + OFF_PLAYER_IS_PENDING_REVIVE, 0);
+    mem.put_u32(datas + 0x18, 0);
+    life = read_player_life_fields(mem, player);
+    CHECK(!life.cur_hp.has_value());
+    CHECK(life.alive.has_value() && *life.alive);
+    mem.put_u32(datas + 0x18, 0x110);
 }
 
 void test_skill_state() {
@@ -911,6 +953,7 @@ void test_aim_eligibility() {
     CHECK(aim_entity_eligible(e));
     e.in_stealth = true;
     CHECK(!aim_entity_eligible(e));
+    CHECK(aim_entity_eligible(e, AimEntityFilter{false, true, true}));
     e.in_stealth = false;
     e.knocked = true;
     CHECK(!aim_entity_eligible(e));
@@ -920,7 +963,10 @@ void test_aim_eligibility() {
     e.visible = true;
     e.in_skill_transform = true;
     e.wearing_camouflage = true;
-    CHECK(aim_entity_eligible(e));
+    CHECK(!aim_entity_eligible(e));
+    CHECK(aim_entity_eligible(e, AimEntityFilter{true, false, false}));
+    CHECK(!aim_entity_eligible(e, AimEntityFilter{true, false, true}));
+    CHECK(!aim_entity_eligible(e, AimEntityFilter{true, true, false}));
 }
 
 } // namespace
