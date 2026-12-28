@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace esp {
@@ -284,15 +285,39 @@ bool ProcessMem::write(uint64_t addr, const void *buf, size_t len) {
         // Dibuka malas: mode --diag/--once dan overlay tanpa silent aim tetap read-only.
         write_fd = open(("/proc/" + std::to_string(pid) + "/mem").c_str(),
                         O_RDWR | O_CLOEXEC);
-        if (write_fd < 0) {
-            return false;
+    }
+    if (write_fd >= 0) {
+        const uint8_t *in = static_cast<const uint8_t *>(buf);
+        size_t done = 0;
+        bool ok = true;
+        while (done < len) {
+            ssize_t n = pwrite(write_fd, in + done, len - done,
+                               static_cast<off_t>(addr + done));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            if (n == 0) {
+                ok = false;
+                break;
+            }
+            done += static_cast<size_t>(n);
+        }
+        if (ok) {
+            return true;
         }
     }
-    const uint8_t *in = static_cast<const uint8_t *>(buf);
+    // Beberapa ROM menolak open /proc/pid/mem O_RDWR; process_vm_writev
+    // menulis langsung ke mapping writable tanpa file descriptor.
     size_t done = 0;
     while (done < len) {
-        ssize_t n = pwrite(write_fd, in + done, len - done,
-                           static_cast<off_t>(addr + done));
+        iovec local{const_cast<uint8_t *>(static_cast<const uint8_t *>(buf) + done),
+                    len - done};
+        iovec remote{reinterpret_cast<void *>(addr + done), len - done};
+        ssize_t n = process_vm_writev(pid, &local, 1, &remote, 1, 0);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;

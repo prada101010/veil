@@ -5,6 +5,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -975,27 +976,20 @@ void test_aim_eligibility() {
 
 void test_anticheat_plan() {
     const uint64_t base = 0x7000000000ULL;
-    AntiCheatCodeCave cave = build_anti_cheat_code_cave(base);
-    CHECK(cave.stub_addr == base + RVA_ANOGS_CODE_CAVE);
-    CHECK(cave.bytes.size() == 32);
-    // ldr x0, [pc, #8]; ret
-    CHECK(cave.bytes[0] == 0x40 && cave.bytes[1] == 0x00 && cave.bytes[2] == 0x00 &&
-          cave.bytes[3] == 0x58);
-    CHECK(cave.bytes[4] == 0xC0 && cave.bytes[5] == 0x03 && cave.bytes[6] == 0x5F &&
-          cave.bytes[7] == 0xD6);
-    uint64_t literal = 0;
-    std::memcpy(&literal, cave.bytes.data() + 8, 8);
-    CHECK(literal == cave.blob_addr);
-    CHECK(cave.bytes[16] == 0 && cave.bytes[17] == 0);  // report length = 0
-    uint64_t data_ptr = 0;
-    std::memcpy(&data_ptr, cave.bytes.data() + 18, 8);
-    CHECK(data_ptr == cave.blob_addr + 10);
-    CHECK(cave.bytes[26] == 0);
-    auto table = build_root_check_table(base);
-    CHECK(table.size() == ANOGS_ROOT_CHECKS);
-    for (uint64_t fn : table) {
-        CHECK(fn == base + RVA_ANOGS_ZERO_RET);
-    }
+    CHECK(RVA_ANOGS_ROOT_READY + 1 <= RVA_ANOGS_ROOT_EVIDENCE);
+    CHECK(RVA_ANOGS_ROOT_EVIDENCE + ANOGS_ROOT_EVIDENCE_LEN <= RVA_ANOGS_ROOT_CTX_PTR);
+    CHECK(RVA_ANOGS_ROOT_CTX_PTR + 8 <= RVA_ANOGS_TDM_READY);
+    CHECK(OFF_ANOGS_ROOT_CTX_RESULT != OFF_ANOGS_ROOT_CTX_READY);
+    CHECK((base + RVA_ANOGS_ROOT_CTX_PTR) > base);
+
+    std::istringstream maps(
+        "7000000000-7000001000 r--p 00000000 00:00 0 /x/libanogs.so\n"
+        "7000001000-7000100000 r-xp 00001000 00:00 0 /x/libanogs.so\n"
+        "7000100000-7000200000 rw-p 00100000 00:00 0 /x/other.so\n");
+    auto bases = parse_library_bases(maps, "libanogs.so");
+    CHECK(bases.size() == 2);
+    CHECK(bases[0] == 0x7000000000ULL);
+    CHECK(bases[1] == 0x7000000000ULL);
 }
 
 } // namespace
