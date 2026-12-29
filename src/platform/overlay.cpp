@@ -42,6 +42,7 @@ constexpr auto LAUNCH_RETRY = std::chrono::seconds(15);
 constexpr auto STATE_REFRESH = std::chrono::milliseconds(500);
 constexpr auto ESP_REFRESH = std::chrono::milliseconds(25);
 constexpr auto AIM_TARGET_REFRESH = std::chrono::milliseconds(40);
+constexpr auto AIM_COLLIDER_REFRESH = std::chrono::milliseconds(8);
 constexpr auto AIM_HOLD = std::chrono::milliseconds(250);
 
 std::atomic<bool> g_running{true};
@@ -111,6 +112,9 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
 
     FireTracker tracker(AIM_HOLD);
     SilentAimWriter aim_writer;
+    WeaponTuner weapon_tuner;
+    AimColliderWriter aim_collider_writer;
+    AimAssistModeTuner aim_assist_tuner;
     uint64_t aim_local = 0;
     std::optional<Quat> aim_base;
     std::optional<AimTarget> aim_target;
@@ -120,8 +124,10 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
     auto last_entities_time = FireClock::time_point{};
     auto next_collect = FireClock::time_point{};
     auto next_aim_target = FireClock::time_point{};
+    auto next_aim_collider = FireClock::time_point{};
     bool aim_was_armed = false;
     bool aim_logged = false;
+    bool aim_collider_logged = false;
 
     auto release_aim = [&]() {
         if (aim_writer.active() && aim_local != 0 && mem) {
@@ -136,6 +142,25 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
         aim_was_armed = false;
         aim_logged = false;
     };
+    auto restore_weapon = [&]() {
+        if (mem) {
+            weapon_tuner.restore(*mem);
+        }
+        weapon_tuner.reset();
+    };
+    auto release_aim_collider = [&]() {
+        if (mem) {
+            aim_collider_writer.release(*mem);
+        }
+        aim_collider_writer.reset();
+        aim_collider_logged = false;
+    };
+    auto restore_aim_assist = [&]() {
+        if (mem) {
+            aim_assist_tuner.restore(*mem);
+        }
+        aim_assist_tuner.reset();
+    };
     auto reset_match_cache = [&]() {
         last_col = EspCollection{};
         have_col = false;
@@ -148,6 +173,9 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
     while (g_running.load()) {
         if (!mem) {
             release_aim();
+            restore_weapon();
+            release_aim_collider();
+            restore_aim_assist();
             std::string err;
             bool connected = false;
             if (forced_pid > 0) {
@@ -276,6 +304,9 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                 ++state_errors;
                 if (state_errors >= 5) {
                     release_aim();
+                    restore_weapon();
+                    release_aim_collider();
+                    restore_aim_assist();
                     reset_match_cache();
                     state.reset();
                     log_line("state unreadable, reconnecting: " + err);
@@ -304,12 +335,18 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                 if (next) {
                     if (!state || state->local_player != next->local_player) {
                         release_aim();
+                        restore_weapon();
+                        release_aim_collider();
+                        restore_aim_assist();
                         reset_match_cache();
                     }
                     state = *next;
                 } else {
                     if (state) {
                         release_aim();
+                        restore_weapon();
+                        release_aim_collider();
+                        restore_aim_assist();
                         reset_match_cache();
                         log_line("match ended/inactive; features disabled automatically");
                     }
@@ -333,6 +370,12 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
 
         now = FireClock::now();
         if (!have_col || collected_local != state->local_player || now >= next_collect) {
+            std::string tuner_msg = weapon_tuner.update(
+                *mem, state->local_player, options.no_spread.load(), options.no_recoil.load(),
+                options.weapon_all.load(), options.weapon_mask.load());
+            if (!tuner_msg.empty()) {
+                log_line(tuner_msg);
+            }
             EspCollection fresh = collect_esp(*mem, static_info, *state, reader, false);
             if (!fresh.camera.valid && have_col && last_col.camera.valid) {
                 fresh.camera = last_col.camera;
@@ -371,6 +414,57 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
                 snap.status += " | silent aim";
             }
             publish(shared, std::move(snap));
+        }
+
+        std::string sniper_msg =
+            aim_assist_tuner.update(*mem, state->local_player, options.sniper_aim_assist.load());
+        if (!sniper_msg.empty()) {
+            log_line(sniper_msg);
+        }
+
+        now = FireClock::now();
+        if (options.aim_collider.load()) {
+            if (now >= next_aim_collider) {
+                next_aim_collider = now + AIM_COLLIDER_REFRESH;
+                uint64_t target = 0;
+                uint64_t current_collider = 0;
+                const EspEntity *enemy = nullptr;
+                if (mem->read_u64(state->local_player + OFF_PLAYER_LOCKED_AIM_TARGET, target) &&
+                    is_user_ptr(target) &&
+                    mem->read_u64(target + OFF_ATTACKABLE_LOCKED_AIM_COLLIDER, current_collider) &&
+                    is_user_ptr(current_collider)) {
+                    for (const auto &e : last_col.entities) {
+                        if (!e.is_ai && e.player == target) {
+                            enemy = &e;
+                            break;
+                        }
+                    }
+                }
+                const HitPart cpart = hit_part_at(options.aim_collider_part.load());
+                bool applied = false;
+                if (enemy) {
+                    auto part_chk = player_hit_part_position(
+                        *mem, reader, target, cpart, enemy->root, enemy->head, false);
+                    if (part_chk.world) {
+                        auto candidates = read_aim_assist_colliders(*mem, state->local_player);
+                        auto collider =
+                            select_aim_collider_near(candidates, *part_chk.world, 0.6f);
+                        if (collider) {
+                            applied = aim_collider_writer.apply(*mem, target, *collider);
+                        }
+                    }
+                }
+                if (applied) {
+                    if (!aim_collider_logged) {
+                        aim_collider_logged = true;
+                        log_line(fmt("aim collider -> %s", hit_part_id(cpart)));
+                    }
+                } else if (aim_collider_writer.active()) {
+                    aim_collider_writer.release(*mem);
+                }
+            }
+        } else if (aim_collider_writer.active()) {
+            release_aim_collider();
         }
 
         const bool silent_enabled = options.silent_aim.load();
@@ -483,6 +577,12 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
         }
         auto now_end = FireClock::now();
         auto wake = next_collect;
+        if (options.aim_collider.load() || options.sniper_aim_assist.load()) {
+            auto feature_wake = now_end + std::chrono::milliseconds(8);
+            if (feature_wake < wake) {
+                wake = feature_wake;
+            }
+        }
         if (silent_enabled) {
             auto aim_wake = now_end + std::chrono::milliseconds(armed ? 2 : 15);
             if (aim_wake < wake) {
@@ -496,6 +596,9 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
         }
     }
     release_aim();
+    restore_weapon();
+    release_aim_collider();
+    restore_aim_assist();
 }
 void apply_theme() {
     ImGui::StyleColorsDark();
@@ -599,7 +702,31 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
                 }
                 ImGui::EndCombo();
             }
+            ImGui::EndDisabled();
             ImGui::Separator();
+            menu_checkbox("Sniper aim assist", options.sniper_aim_assist);
+            menu_checkbox("Aim Collider", options.aim_collider);
+            ImGui::BeginDisabled(!options.aim_collider.load());
+            int collider_part = std::clamp(options.aim_collider_part.load(), 0,
+                                           HIT_PART_COUNT - 1);
+            if (ImGui::BeginCombo("Collider part",
+                                  hit_part_label(hit_part_at(collider_part)))) {
+                for (int i = 0; i < HIT_PART_COUNT; ++i) {
+                    const HitPart part = hit_part_at(i);
+                    const bool selected = i == collider_part;
+                    if (ImGui::Selectable(hit_part_label(part), selected)) {
+                        options.aim_collider_part.store(i);
+                    }
+                    if (selected) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("Override game aim-assist target collider");
+            ImGui::Separator();
+            ImGui::BeginDisabled(!silent);
             menu_checkbox("Ignore knockdown", options.aim_ignore_knockdown);
             menu_checkbox("Ignore Morse", options.aim_ignore_morse);
             menu_checkbox("Ignore Wukong", options.aim_ignore_wukong);
@@ -607,6 +734,31 @@ void render_menu(const Snapshot &snap, EspOptions &options, float font_scale) {
             ImGui::EndDisabled();
             ImGui::TextDisabled("Team check and visible check: always active");
             ImGui::TextDisabled("Aim active only during a match");
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Weapon")) {
+            menu_checkbox("No Spread", options.no_spread);
+            menu_checkbox("No Recoil", options.no_recoil);
+            ImGui::Separator();
+            menu_checkbox("All weapons", options.weapon_all);
+            ImGui::BeginDisabled(options.weapon_all.load());
+            ImGui::TextDisabled("Weapon whitelist");
+            ImGui::BeginChild("weapon_whitelist", ImVec2(0.0f, 170.0f), true);
+            uint64_t mask = options.weapon_mask.load();
+            for (int i = 0; i < WEAPON_WHITELIST_COUNT; ++i) {
+                bool checked = (mask & (uint64_t{1} << i)) != 0;
+                if (ImGui::Checkbox(WEAPON_WHITELIST[i].label, &checked)) {
+                    if (checked) {
+                        mask |= uint64_t{1} << i;
+                    } else {
+                        mask &= ~(uint64_t{1} << i);
+                    }
+                    options.weapon_mask.store(mask);
+                }
+            }
+            ImGui::EndChild();
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("Active local weapon only; restores on switch");
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("System")) {

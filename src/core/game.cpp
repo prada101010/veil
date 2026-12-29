@@ -1131,6 +1131,64 @@ std::optional<uint8_t> read_player_id_team_field(const Memory &mem, uint64_t pla
     return mem_u8(mem, player + OFF_PLAYER_ID_TEAM);
 }
 
+MatchTeamLookup lookup_match_team_raw(const Memory &mem, uint64_t match_game, uint64_t player) {
+    MatchTeamLookup result;
+    if (!is_user_ptr(match_game) || !is_user_ptr(player)) {
+        return result;
+    }
+    auto dict = mem_u64(mem, match_game + OFF_MATCH_TEAM_DICT);
+    if (!dict || !is_user_ptr(*dict)) {
+        return result;
+    }
+    result.dict_present = true;
+    auto key = mem_u32(mem, player + OFF_PLAYER_ID);
+    if (!key || *key == 0) {
+        return result;
+    }
+    auto entries = mem_u64(mem, *dict + OFF_DICT_ENTRIES);
+    auto array_len = entries && is_user_ptr(*entries)
+                         ? mem_i32(mem, *entries + OFF_ARRAY_LENGTH)
+                         : std::nullopt;
+    if (!entries || !is_user_ptr(*entries) || !array_len || *array_len <= 0) {
+        return result;
+    }
+    // Dictionary slots can outlive removals: occupied entries may sit beyond
+    // count, so scan the full bounded backing array.
+    auto n = bounded_count(*array_len, static_cast<uint64_t>(*array_len));
+    if (!n) {
+        return result;
+    }
+    std::vector<uint8_t> raw(*n * static_cast<size_t>(DICT_TEAM_ENTRY_STRIDE));
+    if (!mem.read(*entries + OFF_ARRAY_DATA, raw.data(), raw.size())) {
+        return result;
+    }
+    auto rd_u32 = [](const uint8_t *p) {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    for (size_t i = 0; i < *n; ++i) {
+        const uint8_t *entry = raw.data() + i * DICT_TEAM_ENTRY_STRIDE;
+        if (static_cast<int32_t>(rd_u32(entry)) < 0) {
+            continue; // free dictionary slot
+        }
+        if (rd_u32(entry + DICT_TEAM_KEY_OFFSET) != *key) {
+            continue;
+        }
+        result.found = true;
+        result.value = entry[DICT_TEAM_VALUE_OFFSET];
+        return result;
+    }
+    return result;
+}
+
+std::optional<uint8_t> lookup_match_team(const Memory &mem, uint64_t match_game, uint64_t player) {
+    MatchTeamLookup lookup = lookup_match_team_raw(mem, match_game, player);
+    if (!lookup.found || lookup.value == 0xFF) {
+        return std::nullopt;
+    }
+    return lookup.value;
+}
+
 std::optional<int32_t> player_team(const ProcessMem &mem, uint64_t player, std::string *err) {
     if (auto direct = read_player_team_field(mem, player)) {
         return direct;
@@ -1144,9 +1202,25 @@ std::optional<int32_t> player_team(const ProcessMem &mem, uint64_t player, std::
     return static_cast<int32_t>(static_cast<uint32_t>(out.x0));
 }
 
-TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local) {
+TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local, uint64_t match_game,
+                          uint32_t game_mode) {
     TeamJudge judge;
     judge.local = local;
+    judge.match_game = match_game;
+    judge.game_mode = game_mode;
+    judge.faction_mode = game_mode == GAME_MODE_FACTION;
+    judge.local_pid_team = read_player_id_team_field(mem, local);
+    if (judge.faction_mode) {
+        judge.local_faction = read_player_faction_id(mem, local);
+    }
+    if (match_game != 0) {
+        MatchTeamLookup lookup = lookup_match_team_raw(mem, match_game, local);
+        judge.match_dict_present = lookup.dict_present;
+        if (lookup.found) {
+            judge.local_match_team = lookup.value;
+        }
+    }
+    // TeamIndex is kept only for status logging; IsSameTeam does not use it.
     std::string err;
     auto team = player_team(mem, local, &err);
     if (team) {
@@ -1174,23 +1248,33 @@ bool is_teamless_mode(uint32_t game_mode) {
 
 std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
                                 std::string *err) {
-    // MatchGame.IsSameTeam compares PlayerID byte (+0x488), but TeamIndex can
-    // collide (0 for everyone) in solo modes, and the byte can collide in other
-    // modes; require both to agree when both are readable.
-    auto local_pid_team = read_player_id_team_field(mem, judge.local);
+    // GameFacade.IsSameTeam takes precedence for faction modes.
+    if (judge.faction_mode) {
+        auto enemy_faction = read_player_faction_id(mem, enemy);
+        if (!judge.local_faction || !enemy_faction) {
+            if (err) *err = "faction: unknown";
+            return std::nullopt;
+        }
+        return *judge.local_faction == *enemy_faction;
+    }
+    // PlayerID.HGJLEHELHNL(): when the match team dictionary exists it is
+    // authoritative; a missing key/0xFF is unknown, never the raw PID byte.
+    if (judge.match_dict_present) {
+        if (!judge.local_match_team || *judge.local_match_team == 0xFF) {
+            if (err) *err = "match_team: local unknown";
+            return std::nullopt;
+        }
+        MatchTeamLookup enemy_lookup = lookup_match_team_raw(mem, judge.match_game, enemy);
+        if (!enemy_lookup.found || enemy_lookup.value == 0xFF) {
+            if (err) *err = "match_team: enemy unknown";
+            return std::nullopt;
+        }
+        return *judge.local_match_team == enemy_lookup.value;
+    }
+    // Offline / no dictionary: raw PlayerID team byte at Player+0x488.
     auto enemy_pid_team = read_player_id_team_field(mem, enemy);
-    std::string enemy_err;
-    auto enemy_team = player_team(mem, enemy, &enemy_err);
-    bool have_pid = local_pid_team && enemy_pid_team;
-    bool have_idx = judge.local_team && enemy_team;
-    if (have_pid && have_idx) {
-        return *local_pid_team == *enemy_pid_team && *judge.local_team == *enemy_team;
-    }
-    if (have_pid) {
-        return *local_pid_team == *enemy_pid_team;
-    }
-    if (have_idx) {
-        return *judge.local_team == *enemy_team;
+    if (judge.local_pid_team && enemy_pid_team) {
+        return *judge.local_pid_team == *enemy_pid_team;
     }
     EmuOutcome out;
     std::string facade_err;
@@ -1202,10 +1286,6 @@ std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, u
         std::string parts;
         if (!judge.local_team_error.empty()) {
             parts += "local_team: " + judge.local_team_error;
-        }
-        if (!enemy_team) {
-            if (!parts.empty()) parts += "; ";
-            parts += "enemy_team: " + enemy_err;
         }
         if (!parts.empty()) parts += "; ";
         parts += "IsSameTeam: " + facade_err;
@@ -1347,6 +1427,14 @@ void finalize_life(LifeCheck &life) {
 }
 
 } // namespace
+
+std::optional<uint8_t> read_player_faction_id(const Memory &mem, uint64_t player) {
+    auto addr = pri_value_addr(mem, player, PRI_VAR_FACTION_ID);
+    if (!addr) {
+        return std::nullopt;
+    }
+    return mem_u8(mem, *addr);
+}
 
 LifeCheck read_player_life_fields(const Memory &mem, uint64_t player) {
     LifeCheck life;
@@ -2059,36 +2147,115 @@ std::string read_player_name(const ProcessMem &mem, uint64_t player, std::string
     return {};
 }
 
-std::string read_player_weapon(const ProcessMem &mem, uint64_t player, std::string *source) {
-    uint64_t weapon = 0;
-    std::string weapon_source;
+namespace {
+
+std::string normalize_weapon_token(const std::string &name) {
+    std::string out;
+    out.reserve(name.size());
+    for (unsigned char c : name) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<unsigned char>(c - 'A' + 'a');
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+bool weapon_name_in_whitelist(const std::string &name, uint64_t mask, bool all_weapons) {
+    if (all_weapons) {
+        return true;
+    }
+    std::string normalized = normalize_weapon_token(name);
+    if (normalized.empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < WEAPON_WHITELIST.size(); ++i) {
+        if ((mask & (uint64_t{1} << i)) == 0) {
+            continue;
+        }
+        const WeaponWhitelistEntry &entry = WEAPON_WHITELIST[i];
+        for (const char *candidate : {entry.label, entry.alias, entry.alias2}) {
+            if (!candidate) {
+                continue;
+            }
+            std::string token = normalize_weapon_token(candidate);
+            if (!token.empty() && normalized.find(token) != std::string::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<uint64_t> read_weapon_profile_ptrs(const Memory &mem, uint64_t weapon) {
+    std::vector<uint64_t> out;
+    auto add = [&](uint64_t ptr) {
+        if (!is_user_ptr(ptr) || (ptr & 7) != 0) {
+            return;
+        }
+        if (std::find(out.begin(), out.end(), ptr) == out.end()) {
+            out.push_back(ptr);
+        }
+    };
+    if (!is_user_ptr(weapon)) {
+        return out;
+    }
+    if (auto profile = mem_u64(mem, weapon + OFF_WEAPON_GUN_FEEL_PROFILE)) {
+        add(*profile);
+    }
+    if (auto gun_feel = mem_u64(mem, weapon + OFF_WEAPON_GUN_FEEL)) {
+        if (is_user_ptr(*gun_feel) && (*gun_feel & 7) == 0) {
+            if (auto profile = mem_u64(mem, *gun_feel + 0x18)) {
+                add(*profile);
+            }
+            if (auto profile = mem_u64(mem, *gun_feel + 0x20)) {
+                add(*profile);
+            }
+        }
+    }
+    return out;
+}
+
+std::optional<uint64_t> read_player_weapon_ptr(const ProcessMem &mem, uint64_t player,
+                                               std::string *source) {
+    if (!is_user_ptr(player)) {
+        if (source) *source = "weapon:unavailable";
+        return std::nullopt;
+    }
     if (auto holder = mem_u64(mem, player + OFF_ACTIVE_UI_SIGHTING_WEAPON)) {
         if (is_user_ptr(*holder) && (*holder & 7) == 0) {
-            weapon = *holder;
-            weapon_source = "ActiveUISightingWeapon@0x678";
+            if (source) *source = "ActiveUISightingWeapon@0x678";
+            return *holder;
         }
     }
     EmuOutcome out;
-    if (!weapon &&
-        call_method(mem, RVA_GET_ACTIVE_WEAPON, {player}, MAX_PLAYER_METHOD_STEPS, out) &&
+    if (call_method(mem, RVA_GET_ACTIVE_WEAPON, {player}, MAX_PLAYER_METHOD_STEPS, out) &&
         is_user_ptr(out.x0) && (out.x0 & 7) == 0) {
-        weapon = out.x0;
-        weapon_source = "GetActiveWeapon";
+        if (source) *source = "GetActiveWeapon";
+        return out.x0;
     }
-    if (!weapon &&
-        call_method(mem, RVA_GET_WEAPON_ON_HAND, {player}, MAX_PLAYER_METHOD_STEPS, out) &&
+    if (call_method(mem, RVA_GET_WEAPON_ON_HAND, {player}, MAX_PLAYER_METHOD_STEPS, out) &&
         is_user_ptr(out.x0) && (out.x0 & 7) == 0) {
-        weapon = out.x0;
-        weapon_source = "GetWeaponOnHand";
+        if (source) *source = "GetWeaponOnHand";
+        return out.x0;
     }
-    if (!weapon) {
-        if (source) *source = "weapon:unavailable";
+    if (source) *source = "weapon:unavailable";
+    return std::nullopt;
+}
+
+std::string read_weapon_name(const ProcessMem &mem, uint64_t weapon, std::string *source) {
+    if (!is_user_ptr(weapon)) {
+        if (source) *source = "name-unavailable";
         return {};
     }
-
+    EmuOutcome out;
     if (call_method(mem, RVA_GET_RESOLVED_WEAPON_NAME, {weapon}, MAX_WEAPON_NAME_STEPS, out)) {
         if (auto name = read_il2cpp_string(mem, out.x0)) {
-            if (source) *source = weapon_source + "/GetResolvedWeaponName";
+            if (source) *source = "GetResolvedWeaponName";
             return *name;
         }
     }
@@ -2099,14 +2266,366 @@ std::string read_player_weapon(const ProcessMem &mem, uint64_t player, std::stri
         }
         if (auto name = read_il2cpp_string(mem, managed)) {
             if (source) {
-                *source = weapon_source + fmt("/field@0x%llX",
-                                              static_cast<unsigned long long>(off));
+                *source = fmt("field@0x%llX", static_cast<unsigned long long>(off));
             }
             return *name;
         }
     }
-    if (source) *source = weapon_source + "/name-unavailable";
+    if (source) *source = "name-unavailable";
     return {};
+}
+
+std::string read_player_weapon(const ProcessMem &mem, uint64_t player, std::string *source) {
+    std::string weapon_source;
+    auto weapon = read_player_weapon_ptr(mem, player, &weapon_source);
+    if (!weapon) {
+        if (source) *source = "weapon:unavailable";
+        return {};
+    }
+    std::string name_source;
+    std::string name = read_weapon_name(mem, *weapon, &name_source);
+    if (source) *source = weapon_source + "/" + name_source;
+    return name;
+}
+
+std::vector<AimColliderCandidate> read_aim_assist_colliders(const Memory &mem, uint64_t local) {
+    std::vector<AimColliderCandidate> out;
+    if (!is_user_ptr(local)) {
+        return out;
+    }
+    auto read_u64_at = [&](uint64_t addr, uint64_t &value) {
+        return mem.read(addr, &value, sizeof(value));
+    };
+    auto read_i32_at = [&](uint64_t addr, int32_t &value) {
+        return mem.read(addr, &value, sizeof(value));
+    };
+    auto add_from_assist = [&](uint64_t assist) {
+        if (!is_user_ptr(assist) || (assist & 7) != 0) {
+            return;
+        }
+        for (uint64_t list_off : OFF_AIM_ASSIST_SCAN_LISTS) {
+            if (out.size() >= 64) {
+                return;
+            }
+            uint64_t list = 0;
+            if (!read_u64_at(assist + list_off, list) || !is_user_ptr(list) ||
+                (list & 7) != 0) {
+                continue;
+            }
+            uint64_t items = 0;
+            int32_t size = 0;
+            if (!read_u64_at(list + OFF_LIST_ITEMS, items) || !is_user_ptr(items) ||
+                (items & 7) != 0 || !read_i32_at(list + OFF_LIST_SIZE, size)) {
+                continue;
+            }
+            int32_t array_len = 0;
+            if (size <= 0 || size > 128 || !read_i32_at(items + 0x18, array_len) ||
+                array_len < 0 || size > array_len) {
+                continue;
+            }
+            for (int32_t i = 0; i < size && out.size() < 64; ++i) {
+                uint64_t item = 0;
+                if (!read_u64_at(items + 0x20 + static_cast<uint64_t>(i) * 8, item) ||
+                    !is_user_ptr(item) || (item & 7) != 0) {
+                    continue;
+                }
+                uint64_t collider = 0;
+                if (!read_u64_at(item + OFF_SCAN_COLLIDER, collider) ||
+                    !is_user_ptr(collider) || (collider & 7) != 0) {
+                    continue;
+                }
+                float xyz[3]{};
+                if (!mem.read(item + OFF_SCAN_POINT, xyz, sizeof(xyz))) {
+                    continue;
+                }
+                Vec3 point{xyz[0], xyz[1], xyz[2]};
+                if (!point.is_finite()) {
+                    continue;
+                }
+                bool duplicate = false;
+                for (const auto &existing : out) {
+                    if (existing.collider == collider) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    out.push_back({collider, point});
+                }
+            }
+        }
+    };
+    uint64_t assist = 0;
+    if (read_u64_at(local + OFF_PLAYER_AIM_ASSIST, assist)) {
+        add_from_assist(assist);
+    }
+    if (read_u64_at(local + OFF_PLAYER_AIM_ASSIST_SIGHTING, assist)) {
+        add_from_assist(assist);
+    }
+    return out;
+}
+
+std::optional<uint64_t> select_aim_collider_near(
+    const std::vector<AimColliderCandidate> &candidates, const Vec3 &part_point,
+    float max_distance) {
+    if (!part_point.is_finite() || !(max_distance > 0.0f)) {
+        return std::nullopt;
+    }
+    std::optional<uint64_t> best;
+    float best_dist = max_distance;
+    for (const auto &candidate : candidates) {
+        if (!candidate.collider || !candidate.point.is_finite()) {
+            continue;
+        }
+        float dist = candidate.point.sub(part_point).length();
+        if (std::isfinite(dist) && dist <= best_dist) {
+            best_dist = dist;
+            best = candidate.collider;
+        }
+    }
+    return best;
+}
+
+bool AimColliderWriter::apply(ProcessMem &mem, uint64_t target, uint64_t collider) {
+    if (!is_user_ptr(target) || !is_user_ptr(collider) || (target & 7) != 0 ||
+        (collider & 7) != 0) {
+        return false;
+    }
+    if (target_ != 0 && (target_ != target || collider_ != collider)) {
+        release(mem);
+    }
+    uint64_t current = 0;
+    if (!mem.read_u64(target + OFF_ATTACKABLE_LOCKED_AIM_COLLIDER, current) ||
+        !is_user_ptr(current)) {
+        return false;
+    }
+    if (current == collider) {
+        return true;
+    }
+    if (!wrote_) {
+        original_ = current;
+    }
+    if (!mem.write(target + OFF_ATTACKABLE_LOCKED_AIM_COLLIDER, &collider, sizeof(collider))) {
+        return false;
+    }
+    uint64_t check = 0;
+    if (!mem.read_u64(target + OFF_ATTACKABLE_LOCKED_AIM_COLLIDER, check) || check != collider) {
+        return false;
+    }
+    target_ = target;
+    collider_ = collider;
+    wrote_ = true;
+    return true;
+}
+
+void AimColliderWriter::release(ProcessMem &mem) {
+    if (wrote_ && target_ != 0 && collider_ != 0) {
+        uint64_t current = 0;
+        if (mem.read_u64(target_ + OFF_ATTACKABLE_LOCKED_AIM_COLLIDER, current) &&
+            current == collider_) {
+            mem.write(target_ + OFF_ATTACKABLE_LOCKED_AIM_COLLIDER, &original_, sizeof(original_));
+        }
+    }
+    reset();
+}
+
+void AimColliderWriter::reset() {
+    target_ = 0;
+    collider_ = 0;
+    original_ = 0;
+    wrote_ = false;
+}
+
+std::string AimAssistModeTuner::update(ProcessMem &mem, uint64_t local, bool enabled) {
+    if (!is_user_ptr(local) || (local & 7) != 0) {
+        if (patched_) {
+            restore(mem);
+        }
+        return {};
+    }
+    if (local_ != 0 && local_ != local) {
+        restore(mem);
+    }
+    if (!enabled) {
+        if (patched_) {
+            restore(mem);
+            return "sniper aim assist: off";
+        }
+        return {};
+    }
+    int32_t mode = 0;
+    if (!mem.read_i32(local + OFF_PLAYER_AIM_ASSIST_MODE, mode)) {
+        return {};
+    }
+    if (mode == 0) {
+        if (!patched_) {
+            local_ = local;
+            original_ = 0;
+            patched_ = true;
+            return "sniper aim assist: AllOn";
+        }
+        return {};
+    }
+    if (!patched_) {
+        local_ = local;
+        original_ = mode;
+    }
+    int32_t all_on = 0;
+    if (!mem.write(local + OFF_PLAYER_AIM_ASSIST_MODE, &all_on, sizeof(all_on))) {
+        return {};
+    }
+    int32_t check = 1;
+    if (!mem.read_i32(local + OFF_PLAYER_AIM_ASSIST_MODE, check) || check != 0) {
+        return {};
+    }
+    if (!patched_) {
+        patched_ = true;
+        return fmt("sniper aim assist: mode %d -> AllOn", original_);
+    }
+    return {};
+}
+
+void AimAssistModeTuner::restore(ProcessMem &mem) {
+    if (patched_ && local_ != 0) {
+        int32_t current = 0;
+        if (mem.read_i32(local_ + OFF_PLAYER_AIM_ASSIST_MODE, current) && current == 0) {
+            mem.write(local_ + OFF_PLAYER_AIM_ASSIST_MODE, &original_, sizeof(original_));
+        }
+    }
+    reset();
+}
+
+void AimAssistModeTuner::reset() {
+    local_ = 0;
+    original_ = 0;
+    patched_ = false;
+}
+
+namespace {
+
+bool weapon_profile_bool_block_valid(const Memory &mem, uint64_t profile) {
+    if (!is_user_ptr(profile) || (profile & 7) != 0) {
+        return false;
+    }
+    uint8_t block[9]{};
+    if (!mem.read(profile + OFF_GUN_FEEL_ENABLE_RECOIL, block, sizeof(block))) {
+        return false;
+    }
+    for (uint8_t b : block) {
+        if (b > 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+std::string WeaponTuner::update(ProcessMem &mem, uint64_t player, bool no_spread, bool no_recoil,
+                                bool all_weapons, uint64_t whitelist_mask) {
+    if (!is_user_ptr(player) || (!no_spread && !no_recoil)) {
+        bool had_state = !patches_.empty() || weapon_ != 0;
+        restore(mem);
+        reset();
+        return had_state ? "weapon tuner: off" : std::string();
+    }
+
+    std::string weapon_source;
+    auto weapon = read_player_weapon_ptr(mem, player, &weapon_source);
+    if (!weapon) {
+        bool had_state = !patches_.empty() || weapon_ != 0;
+        restore(mem);
+        reset();
+        return had_state ? "weapon tuner: no active weapon" : std::string();
+    }
+    if (*weapon != weapon_) {
+        restore(mem);
+        reset();
+        weapon_ = *weapon;
+        resolved_weapon_ = weapon_;
+        std::string name_source;
+        weapon_name_ = read_weapon_name(mem, weapon_, &name_source);
+    }
+
+    const bool eligible = weapon_name_in_whitelist(weapon_name_, whitelist_mask, all_weapons);
+    const std::string key =
+        fmt("%llX|%d%d|%d|%llX", static_cast<unsigned long long>(weapon_), no_spread ? 1 : 0,
+            no_recoil ? 1 : 0, all_weapons ? 1 : 0,
+            static_cast<unsigned long long>(whitelist_mask));
+    const bool key_changed = key != status_key_;
+    const bool had_active = !patches_.empty();
+    if (key_changed) {
+        restore(mem);
+        status_key_ = key;
+    } else if (!patches_.empty()) {
+        bool intact = true;
+        for (const Patch &patch : patches_) {
+            uint8_t value = 1;
+            if (!mem.read(patch.addr, &value, 1) || value != 0) {
+                intact = false;
+                break;
+            }
+        }
+        if (intact) {
+            return {};
+        }
+        restore(mem);
+    }
+
+    const std::string label = weapon_name_.empty() ? "unknown" : weapon_name_;
+    if (!eligible) {
+        return key_changed ? "weapon tuner: " + label + " not whitelisted" : std::string();
+    }
+
+    std::vector<uint64_t> offsets;
+    if (no_recoil) {
+        offsets.push_back(OFF_GUN_FEEL_ENABLE_RECOIL);
+        offsets.push_back(OFF_GUN_FEEL_ENABLE_VISUAL_RECOIL);
+    }
+    if (no_spread) {
+        offsets.push_back(OFF_GUN_FEEL_ENABLE_SPREAD);
+    }
+    for (uint64_t profile : read_weapon_profile_ptrs(mem, weapon_)) {
+        if (!weapon_profile_bool_block_valid(mem, profile)) {
+            continue;
+        }
+        for (uint64_t off : offsets) {
+            const uint64_t addr = profile + off;
+            uint8_t current = 0;
+            if (!mem.read(addr, &current, 1) || current == 0) {
+                continue;
+            }
+            const uint8_t zero = 0;
+            if (!mem.write(addr, &zero, 1)) {
+                continue;
+            }
+            patches_.push_back({addr, current});
+        }
+    }
+
+    if (key_changed || (!had_active && !patches_.empty())) {
+        if (patches_.empty()) {
+            return "weapon tuner: " + label + " profile unavailable or already off";
+        }
+        return fmt("weapon tuner: %s spread=%s recoil=%s", label.c_str(),
+                   no_spread ? "off" : "keep", no_recoil ? "off" : "keep");
+    }
+    return {};
+}
+
+void WeaponTuner::restore(ProcessMem &mem) {
+    for (auto it = patches_.rbegin(); it != patches_.rend(); ++it) {
+        mem.write(it->addr, &it->original, 1);
+    }
+    patches_.clear();
+}
+
+void WeaponTuner::reset() {
+    patches_.clear();
+    weapon_ = 0;
+    resolved_weapon_ = 0;
+    weapon_name_.clear();
+    status_key_.clear();
 }
 
 CameraMatrix resolve_camera(const ProcessMem &mem, TransformReader &reader,
@@ -2270,7 +2789,7 @@ EspCollection collect_esp(const ProcessMem &mem, const StaticInfo &info, const G
     vlog(fmt("[local] transform layout=%s", reader.layout_name()));
 
     const bool teamless = is_teamless_mode(state.game_mode);
-    TeamJudge judge = make_team_judge(mem, state.local_player);
+    TeamJudge judge = make_team_judge(mem, state.local_player, state.match_game, state.game_mode);
     if (judge.local_team) {
         vlog(fmt("[team] local_team=%d", *judge.local_team));
     } else {

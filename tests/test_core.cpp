@@ -951,6 +951,163 @@ void test_scan_players_collections() {
     CHECK(bad_scan.players.empty());
 }
 
+void test_team_lookup_and_faction() {
+    FakeMem mem;
+    const uint64_t match = 0x300000;
+    const uint64_t dict = 0x310000;
+    const uint64_t entries = 0x320000;
+    const uint64_t data = entries + OFF_ARRAY_DATA;
+    const uint64_t local = 0x40000;
+    const uint64_t mate = 0x41000;
+    const uint64_t enemy = 0x42000;
+    const uint64_t unknown_val = 0x43000;
+    const uint64_t missing = 0x44000;
+
+    mem.put_u64(match + OFF_MATCH_TEAM_DICT, dict);
+    mem.put_u64(dict + OFF_DICT_ENTRIES, entries);
+    mem.put_i32(dict + OFF_DICT_COUNT, 1); // live count smaller than occupied slot
+    mem.put_i32(entries + OFF_ARRAY_LENGTH, 4);
+    std::vector<uint8_t> zero_entries(4 * DICT_TEAM_ENTRY_STRIDE, 0);
+    mem.put(data, zero_entries.data(), zero_entries.size());
+
+    // slot 0 free, slot 1 enemy team 3, slot 2 mate team 2, slot 3 local team 2.
+    mem.put_i32(data + 0 * DICT_TEAM_ENTRY_STRIDE, -1);
+    auto put_entry = [&](int slot, uint32_t id, uint8_t team) {
+        const uint64_t base = data + slot * DICT_TEAM_ENTRY_STRIDE;
+        mem.put_i32(base, 1);
+        mem.put_u32(base + DICT_TEAM_KEY_OFFSET, id);
+        mem.put_u8(base + DICT_TEAM_VALUE_OFFSET, team);
+    };
+    mem.put_u32(local + OFF_PLAYER_ID, 1001);
+    mem.put_u32(mate + OFF_PLAYER_ID, 1002);
+    mem.put_u32(enemy + OFF_PLAYER_ID, 1003);
+    mem.put_u32(unknown_val + OFF_PLAYER_ID, 1004);
+    mem.put_u32(missing + OFF_PLAYER_ID, 1005);
+    put_entry(3, 1001, 2);
+    put_entry(2, 1002, 2);
+    put_entry(1, 1003, 3);
+
+    auto local_raw = lookup_match_team_raw(mem, match, local);
+    CHECK(local_raw.dict_present);
+    CHECK(local_raw.found && local_raw.value == 2);
+    auto mate_raw = lookup_match_team_raw(mem, match, mate);
+    CHECK(mate_raw.found && mate_raw.value == 2);
+    auto enemy_raw = lookup_match_team_raw(mem, match, enemy);
+    CHECK(enemy_raw.found && enemy_raw.value == 3);
+    auto miss_raw = lookup_match_team_raw(mem, match, missing);
+    CHECK(miss_raw.dict_present && !miss_raw.found);
+    CHECK(lookup_match_team(mem, match, local).value_or(255) == 2);
+    CHECK(!lookup_match_team(mem, match, missing).has_value());
+
+    mem.put_u64(match + OFF_MATCH_TEAM_DICT, 0);
+    auto no_dict = lookup_match_team_raw(mem, match, local);
+    CHECK(!no_dict.dict_present && !no_dict.found);
+
+    // PRI var 0x22 is the faction id.
+    const uint64_t pool = 0x50000;
+    const uint64_t datas = 0x51000;
+    const uint64_t faction_elem = 0x52000;
+    mem.put_u64(local + OFF_PLAYER_PRI_DATA_POOL, pool);
+    mem.put_u64(pool + OFF_PRI_DATAS, datas);
+    mem.put_i32(pool + OFF_PRI_MAX_VAR_COUNT, 0x30);
+    mem.put_i32(datas + 0x18, 0x30);
+    mem.put_u64(datas + 0x20 + PRI_VAR_FACTION_ID * 8, faction_elem);
+    mem.put_u8(faction_elem + OFF_PRI_DATA_VALUE, 4);
+    CHECK(read_player_faction_id(mem, local).value_or(255) == 4);
+    CHECK(GAME_MODE_FACTION == 58);
+}
+
+void test_weapon_helpers() {
+    int m4_index = -1;
+    int awm_index = -1;
+    int ak_index = -1;
+    for (int i = 0; i < WEAPON_WHITELIST_COUNT; ++i) {
+        std::string label = WEAPON_WHITELIST[i].label;
+        if (label == "M4A1") m4_index = i;
+        if (label == "AWM") awm_index = i;
+        if (label == "AK47") ak_index = i;
+    }
+    CHECK(m4_index >= 0 && awm_index >= 0 && ak_index >= 0);
+    const uint64_t m4_bit = uint64_t{1} << m4_index;
+    const uint64_t awm_bit = uint64_t{1} << awm_index;
+    const uint64_t ak_bit = uint64_t{1} << ak_index;
+    CHECK(weapon_name_in_whitelist("M4A1", m4_bit, false));
+    CHECK(weapon_name_in_whitelist("Weapon_M4A1_Skin", m4_bit, false));
+    CHECK(!weapon_name_in_whitelist("M4A1", ak_bit, false));
+    CHECK(weapon_name_in_whitelist("awm", awm_bit, false));
+    CHECK(weapon_name_in_whitelist("AK47", ak_bit, false));
+    CHECK(weapon_name_in_whitelist("", 0, true));
+    CHECK(!weapon_name_in_whitelist("", 0, false));
+    CHECK(!weapon_name_in_whitelist("M4A1", 0, false));
+
+    FakeMem mem;
+    const uint64_t weapon = 0x60000;
+    const uint64_t gun_feel = 0x61000;
+    const uint64_t profile_a = 0x62000;
+    const uint64_t profile_b = 0x63000;
+    const uint64_t profile_c = 0x64000;
+    mem.put_u64(weapon + OFF_WEAPON_GUN_FEEL_PROFILE, profile_a);
+    mem.put_u64(weapon + OFF_WEAPON_GUN_FEEL, gun_feel);
+    mem.put_u64(gun_feel + 0x18, profile_b);
+    mem.put_u64(gun_feel + 0x20, profile_c);
+    auto ptrs = read_weapon_profile_ptrs(mem, weapon);
+    CHECK(ptrs.size() == 3);
+    CHECK(std::find(ptrs.begin(), ptrs.end(), profile_a) != ptrs.end());
+    CHECK(std::find(ptrs.begin(), ptrs.end(), profile_b) != ptrs.end());
+    CHECK(std::find(ptrs.begin(), ptrs.end(), profile_c) != ptrs.end());
+    mem.put_u64(gun_feel + 0x18, profile_a);
+    ptrs = read_weapon_profile_ptrs(mem, weapon);
+    CHECK(ptrs.size() == 2);
+    CHECK(read_weapon_profile_ptrs(mem, 0).empty());
+}
+
+void test_aim_collider_helpers() {
+    FakeMem mem;
+    const uint64_t local = 0x10000;
+    const uint64_t hip = 0x20000;
+    const uint64_t hip_list = 0x21000;
+    const uint64_t hip_items = 0x22000;
+    const uint64_t hip_item = 0x23000;
+    const uint64_t sight = 0x30000;
+    const uint64_t sight_list = 0x31000;
+    const uint64_t sight_items = 0x32000;
+    const uint64_t sight_item = 0x33000;
+    const uint64_t col_a = 0x40000;
+    const uint64_t col_b = 0x41000;
+    mem.put_u64(local + OFF_PLAYER_AIM_ASSIST, hip);
+    mem.put_u64(local + OFF_PLAYER_AIM_ASSIST_SIGHTING, sight);
+    mem.put_u64(hip + OFF_AIM_ASSIST_SCAN_LISTS[0], hip_list);
+    mem.put_u64(hip_list + 0x10, hip_items);
+    mem.put_i32(hip_list + 0x18, 1);
+    mem.put_i32(hip_items + 0x18, 1);
+    mem.put_u64(hip_items + 0x20, hip_item);
+    mem.put_u64(hip_item + OFF_SCAN_COLLIDER, col_a);
+    mem.put_f32(hip_item + OFF_SCAN_POINT + 0, 1.0f);
+    mem.put_f32(hip_item + OFF_SCAN_POINT + 4, 2.0f);
+    mem.put_f32(hip_item + OFF_SCAN_POINT + 8, 3.0f);
+    mem.put_u64(sight + OFF_AIM_ASSIST_SCAN_LISTS[1], sight_list);
+    mem.put_u64(sight_list + 0x10, sight_items);
+    mem.put_i32(sight_list + 0x18, 1);
+    mem.put_i32(sight_items + 0x18, 1);
+    mem.put_u64(sight_items + 0x20, sight_item);
+    mem.put_u64(sight_item + OFF_SCAN_COLLIDER, col_b);
+    mem.put_f32(sight_item + OFF_SCAN_POINT + 0, 1.0f);
+    mem.put_f32(sight_item + OFF_SCAN_POINT + 4, 2.4f);
+    mem.put_f32(sight_item + OFF_SCAN_POINT + 8, 3.0f);
+    auto candidates = read_aim_assist_colliders(mem, local);
+    CHECK(candidates.size() == 2);
+    auto near_a = select_aim_collider_near(candidates, Vec3{1.0f, 2.0f, 3.0f}, 0.6f);
+    CHECK(near_a && *near_a == col_a);
+    auto near_b = select_aim_collider_near(candidates, Vec3{1.0f, 2.4f, 3.0f}, 0.6f);
+    CHECK(near_b && *near_b == col_b);
+    auto too_far = select_aim_collider_near(candidates, Vec3{5.0f, 5.0f, 5.0f}, 0.6f);
+    CHECK(!too_far.has_value());
+    CHECK(read_aim_assist_colliders(mem, 0).empty());
+    // Invalid list size is skipped rather than read out of bounds.
+    mem.put_i32(hip_list + 0x18, 1000);
+    auto filtered = read_aim_assist_colliders(mem, local);
+    CHECK(filtered.size() == 1 && filtered[0].collider == col_b);
+}
 void test_aim_eligibility() {
     EspEntity e;
     e.visible = true;
@@ -1014,6 +1171,9 @@ int main() {
     test_direct_player_fields();
     test_skill_state();
     test_scan_players_collections();
+    test_team_lookup_and_faction();
+    test_weapon_helpers();
+    test_aim_collider_helpers();
     test_aim_eligibility();
     test_anticheat_plan();
     if (g_failures == 0) {

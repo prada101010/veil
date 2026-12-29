@@ -33,6 +33,7 @@ constexpr uint64_t RVA_IS_SAME_TEAM = 0x73F5788;
 
 constexpr uint64_t OFF_MATCH_GAME_MATCH = 0x90;
 constexpr uint64_t OFF_MATCH_GAME_CAMERA_MANAGER = 0xE0;
+constexpr uint64_t OFF_MATCH_TEAM_DICT = 0x358;
 constexpr uint64_t OFF_CAMERA_FIELD_A = 0x20;
 constexpr uint64_t OFF_CAMERA_FIELD_B = 0x28;
 constexpr uint64_t OFF_MATCH_LOCAL_PLAYER = 0xD8;
@@ -73,7 +74,9 @@ constexpr uint64_t OFF_PRI_MAX_VAR_COUNT = 0x18;
 constexpr uint64_t OFF_PRI_DATA_VALUE = 0x18;
 constexpr uint32_t PRI_VAR_CUR_HP = 0;
 constexpr uint32_t PRI_VAR_MAX_HP = 1;
+constexpr uint32_t PRI_VAR_FACTION_ID = 0x22;
 constexpr uint32_t PRI_VAR_IS_KNOCK_DOWN_FROM_PRI = 0x109;
+constexpr uint32_t GAME_MODE_FACTION = 58; // GameServerGameMode == 0x3A
 
 constexpr uint64_t OFF_PLAYER_SKILL_TRANSFORM = 0x13F4;
 constexpr uint64_t OFF_PLAYER_WEARING_CAMOUFLAGE = 0xB60;
@@ -87,6 +90,9 @@ constexpr uint64_t DICT_PLAYER_ENTRY_STRIDE = 0x28;
 constexpr uint64_t DICT_PLAYER_VALUE_OFFSET = 0x20;
 constexpr uint64_t DICT_BYTE_PLAYER_ENTRY_STRIDE = 0x18;
 constexpr uint64_t DICT_BYTE_PLAYER_VALUE_OFFSET = 0x10;
+constexpr uint64_t DICT_TEAM_ENTRY_STRIDE = 0x28;
+constexpr uint64_t DICT_TEAM_KEY_OFFSET = 0x8;
+constexpr uint64_t DICT_TEAM_VALUE_OFFSET = 0x20;
 
 constexpr uint64_t OFF_ROOT_NODE_WRAPPER = 0x748;
 constexpr uint64_t OFF_PLAIN_ROOT_TRANSFORM = 0x780;
@@ -144,6 +150,62 @@ constexpr uint64_t RVA_GET_NICKNAME = 0x7219684;
 constexpr uint64_t RVA_GET_ACTIVE_WEAPON = 0x72007C0;
 constexpr uint64_t RVA_GET_WEAPON_ON_HAND = 0x7200ADC;
 constexpr uint64_t RVA_GET_RESOLVED_WEAPON_NAME = 0x4FEECEC;
+
+constexpr uint64_t OFF_PLAYER_AIM_ASSIST = 0x6B8;
+constexpr uint64_t OFF_PLAYER_AIM_ASSIST_MODE = 0x6E0;
+constexpr uint64_t OFF_PLAYER_AIM_ASSIST_SIGHTING = 0x6E8;
+constexpr uint64_t OFF_PLAYER_LOCKED_AIM_TARGET = 0x6A0;
+constexpr uint64_t OFF_ATTACKABLE_LOCKED_AIM_COLLIDER = 0x80;
+constexpr std::array<uint64_t, 3> OFF_AIM_ASSIST_SCAN_LISTS = {0x40, 0x48, 0x50};
+constexpr uint64_t OFF_SCAN_COLLIDER = 0x20;
+constexpr uint64_t OFF_SCAN_POINT = 0x28;
+// WeaponGunFeelProfileData booleans gating recoil/spread in the gun-feel model.
+constexpr uint64_t OFF_WEAPON_GUN_FEEL = 0x320;
+constexpr uint64_t OFF_WEAPON_GUN_FEEL_PROFILE = 0x328;
+constexpr uint64_t OFF_GUN_FEEL_ENABLE_RECOIL = 0x214;
+constexpr uint64_t OFF_GUN_FEEL_ENABLE_VISUAL_RECOIL = 0x215;
+constexpr uint64_t OFF_GUN_FEEL_ENABLE_SPREAD = 0x21A;
+
+struct WeaponWhitelistEntry {
+    const char *label;
+    const char *alias;
+    const char *alias2;
+};
+
+inline constexpr std::array<WeaponWhitelistEntry, 31> WEAPON_WHITELIST = {{
+    {"Hawk", nullptr, nullptr},
+    {"M7", nullptr, nullptr},
+    {"Skorp", "Skorpion", nullptr},
+    {"RKP", "RPK", nullptr},
+    {"AK47", "AK", nullptr},
+    {"M4A1", "M4", nullptr},
+    {"SCAR", nullptr, nullptr},
+    {"M16A4", "M16", nullptr},
+    {"FAMAS", nullptr, nullptr},
+    {"AUG", nullptr, nullptr},
+    {"Groza", nullptr, nullptr},
+    {"Parafal", nullptr, nullptr},
+    {"AN94", nullptr, nullptr},
+    {"M14", nullptr, nullptr},
+    {"G36", nullptr, nullptr},
+    {"Kingfisher", nullptr, nullptr},
+    {"Woodpecker", nullptr, nullptr},
+    {"SVD", nullptr, nullptr},
+    {"Kar98K", "Kar98", nullptr},
+    {"M82B", nullptr, nullptr},
+    {"AWM", nullptr, nullptr},
+    {"M60", nullptr, nullptr},
+    {"M249", nullptr, nullptr},
+    {"RPD", nullptr, nullptr},
+    {"MP40", nullptr, nullptr},
+    {"MP5", nullptr, nullptr},
+    {"UMP", "UMP45", nullptr},
+    {"Vector", nullptr, nullptr},
+    {"P90", nullptr, nullptr},
+    {"Thompson", nullptr, nullptr},
+    {"VSS", nullptr, nullptr},
+}};
+constexpr int WEAPON_WHITELIST_COUNT = static_cast<int>(WEAPON_WHITELIST.size());
 
 constexpr uint64_t OFF_CACHED_TRANSFORM = 0x58;
 constexpr uint64_t OFF_IS_FROZEN_KNOCK_DOWN = 0xE8;
@@ -223,8 +285,21 @@ struct HeadCheck {
 
 struct TeamJudge {
     uint64_t local = 0;
+    uint64_t match_game = 0;
+    uint32_t game_mode = 0;
+    bool faction_mode = false;
+    bool match_dict_present = false;
     std::optional<int32_t> local_team;
+    std::optional<uint8_t> local_faction;
+    std::optional<uint8_t> local_match_team;
+    std::optional<uint8_t> local_pid_team;
     std::string local_team_error;
+};
+
+struct MatchTeamLookup {
+    bool dict_present = false;
+    bool found = false;
+    uint8_t value = 0xFF;
 };
 
 struct StaticInfo {
@@ -355,11 +430,58 @@ bool player_is_plausible(const Memory &mem, uint64_t player);
 PlayerCandidates scan_players(const Memory &mem, uint64_t match_ctx);
 std::optional<int32_t> read_player_team_field(const Memory &mem, uint64_t player);
 std::optional<uint8_t> read_player_id_team_field(const Memory &mem, uint64_t player);
+MatchTeamLookup lookup_match_team_raw(const Memory &mem, uint64_t match_game, uint64_t player);
+std::optional<uint8_t> lookup_match_team(const Memory &mem, uint64_t match_game, uint64_t player);
+std::optional<uint8_t> read_player_faction_id(const Memory &mem, uint64_t player);
 std::optional<int32_t> player_team(const ProcessMem &mem, uint64_t player, std::string *err = nullptr);
-TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local);
+TeamJudge make_team_judge(const ProcessMem &mem, uint64_t local, uint64_t match_game = 0,
+                          uint32_t game_mode = 0);
 bool is_teamless_mode(uint32_t game_mode);
 std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
                                 std::string *err = nullptr);
+
+bool weapon_name_in_whitelist(const std::string &name, uint64_t mask, bool all_weapons);
+std::vector<uint64_t> read_weapon_profile_ptrs(const Memory &mem, uint64_t weapon);
+struct AimColliderCandidate {
+    uint64_t collider = 0;
+    Vec3 point;
+};
+// Reads the current aim-assist scan results (OJEPLDGCFEF/OOHBDOBKPCP lists) and
+// collects collider pointers with their raycast hit points.
+std::vector<AimColliderCandidate> read_aim_assist_colliders(const Memory &mem, uint64_t local);
+// Selects the collider whose hit point is closest to the chosen body part.
+std::optional<uint64_t> select_aim_collider_near(
+    const std::vector<AimColliderCandidate> &candidates, const Vec3 &part_point,
+    float max_distance);
+// Points target.LockedAimingCollider at the chosen part collider, restoring the
+// previous pointer when disabled or on match end.
+class AimColliderWriter {
+public:
+    bool apply(ProcessMem &mem, uint64_t target, uint64_t collider);
+    void release(ProcessMem &mem);
+    void reset();
+    bool active() const { return wrote_ && target_ != 0 && collider_ != 0; }
+    uint64_t target() const { return target_; }
+    uint64_t collider() const { return collider_; }
+private:
+    uint64_t target_ = 0;
+    uint64_t collider_ = 0;
+    uint64_t original_ = 0;
+    bool wrote_ = false;
+};
+// Forces Player.AEMKEONCNGA (EAimAssist) to AllOn so on-sighting/crosshair aim
+// assist behaves like other weapons, restoring the original mode on disable.
+class AimAssistModeTuner {
+public:
+    std::string update(ProcessMem &mem, uint64_t local, bool enabled);
+    void restore(ProcessMem &mem);
+    void reset();
+    bool active() const { return patched_; }
+private:
+    uint64_t local_ = 0;
+    int32_t original_ = 0;
+    bool patched_ = false;
+};
 
 VisibilityCheck read_player_visibility_fields(const Memory &mem, uint64_t player);
 VisibilityCheck player_visibility(const ProcessMem &mem, uint64_t player);
@@ -386,8 +508,36 @@ bool write_aim(ProcessMem &mem, uint64_t local, const Quat &rotation);
 
 std::optional<std::string> read_il2cpp_string(const Memory &mem, uint64_t managed);
 std::string read_player_name(const ProcessMem &mem, uint64_t player, std::string *source = nullptr);
+std::optional<uint64_t> read_player_weapon_ptr(const ProcessMem &mem, uint64_t player,
+                                               std::string *source = nullptr);
+std::string read_weapon_name(const ProcessMem &mem, uint64_t weapon,
+                             std::string *source = nullptr);
 std::string read_player_weapon(const ProcessMem &mem, uint64_t player,
                                std::string *source = nullptr);
+
+// Patches the active weapon's gun-feel profile booleans, restoring originals on
+// weapon switch, toggle-off, or match end.
+class WeaponTuner {
+public:
+    std::string update(ProcessMem &mem, uint64_t player, bool no_spread, bool no_recoil,
+                       bool all_weapons, uint64_t whitelist_mask);
+    void restore(ProcessMem &mem);
+    void reset();
+    bool active() const { return !patches_.empty(); }
+    uint64_t weapon() const { return weapon_; }
+    const std::string &weapon_name() const { return weapon_name_; }
+
+private:
+    struct Patch {
+        uint64_t addr = 0;
+        uint8_t original = 0;
+    };
+    std::vector<Patch> patches_;
+    uint64_t weapon_ = 0;
+    uint64_t resolved_weapon_ = 0;
+    std::string weapon_name_;
+    std::string status_key_;
+};
 CameraMatrix resolve_camera(const ProcessMem &mem, TransformReader &reader,
                             uint64_t match_game, uint64_t local_player = 0,
                             const std::vector<Vec3> &references = {},

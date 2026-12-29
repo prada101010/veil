@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 
 namespace esp {
 
@@ -25,6 +26,13 @@ struct EspOptions {
     std::atomic<bool> aim_ignore_orion{true};
     std::atomic<float> aim_fov{60.0f};
     std::atomic<int> aim_part{0};
+    std::atomic<bool> no_spread{false};
+    std::atomic<bool> no_recoil{false};
+    std::atomic<bool> weapon_all{false};
+    std::atomic<uint64_t> weapon_mask{0x7FFFFFFFULL}; // WEAPON_WHITELIST_COUNT bits
+    std::atomic<bool> aim_collider{false};
+    std::atomic<int> aim_collider_part{0};
+    std::atomic<bool> sniper_aim_assist{false};
 };
 
 int run_overlay(int forced_pid, EspOptions &options);
