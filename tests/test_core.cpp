@@ -1150,6 +1150,21 @@ void test_anticheat_plan() {
     CHECK(table.size() == ANOGS_ROOT_CHECKS);
     CHECK(table.front() == base + RVA_ANOGS_ZERO_RET);
     CHECK(table.back() == base + RVA_ANOGS_ZERO_RET);
+    CHECK(ANOGS_CHECK_OBJECT_COUNT == 6);
+    for (const NativeCheckObject &obj : ANOGS_CHECK_OBJECTS) {
+        CHECK(obj.global_rva != 0);
+        CHECK(obj.vtable_rva != 0);
+        CHECK(obj.ready_off < obj.object_size);
+        if (obj.result_off != 0) {
+            CHECK(obj.result_off < obj.object_size);
+        }
+        if (obj.bitmask_off != 0) {
+            CHECK(obj.bitmask_off + 4 <= obj.object_size);
+        }
+        if (obj.evidence_len != 0) {
+            CHECK(obj.evidence_off + obj.evidence_len <= obj.object_size);
+        }
+    }
 
     std::istringstream maps(
         "7000000000-7000001000 r--p 00000000 00:00 0 /x/libanogs.so\n"

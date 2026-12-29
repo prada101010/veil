@@ -90,6 +90,7 @@ void AntiCheatPatcher::reset() {
     libanogs_base_ = 0;
     root_table_patched_ = false;
     root_cache_patched_ = false;
+    check_objects_mask_ = 0;
     failure_logged_ = false;
     active_logged_ = false;
     attempts_ = 0;
@@ -167,6 +168,49 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
         }
     }
 
+    // Neutralize libanogs' native check-result objects as they are lazily
+    // created. Verify the vtable before touching an object so a changed layout
+    // or unrelated allocation is left alone.
+    uint32_t check_mask = 0;
+    if (base != 0) {
+        static_assert(ANOGS_CHECK_OBJECT_COUNT <= 32, "check mask overflow");
+        for (size_t i = 0; i < ANOGS_CHECK_OBJECT_COUNT; ++i) {
+            const NativeCheckObject &obj = ANOGS_CHECK_OBJECTS[i];
+            uint64_t ptr = 0;
+            if (!mem.read_u64(base + obj.global_rva, ptr) || !is_user_ptr(ptr)) {
+                continue;
+            }
+            uint64_t vtable = 0;
+            if (!mem.read_u64(ptr, vtable) || vtable != base + obj.vtable_rva) {
+                continue;
+            }
+            bool ok = true;
+            if (obj.result_off != 0) {
+                ok = write_if_different(mem, ptr + obj.result_off, &zero, 1) && ok;
+            }
+            if (obj.bitmask_off != 0) {
+                const uint8_t bits[4] = {0, 0, 0, 0};
+                ok = write_if_different(mem, ptr + obj.bitmask_off, bits, sizeof(bits)) &&
+                     ok;
+            }
+            if (obj.evidence_len != 0) {
+                std::vector<uint8_t> evidence(obj.evidence_len, 0);
+                ok = write_if_different(mem, ptr + obj.evidence_off, evidence.data(),
+                                        evidence.size()) &&
+                     ok;
+            }
+            // Set has-run last so a racing reader never sees the old result.
+            ok = write_if_different(mem, ptr + obj.ready_off, &one, 1) && ok;
+            if (ok) {
+                check_mask |= (1u << i);
+                if ((check_objects_mask_ & (1u << i)) == 0) {
+                    newly += " check-object[" + std::to_string(i) + "]=clean";
+                }
+            }
+        }
+    }
+    check_objects_mask_ = check_mask;
+
     if (!newly.empty()) {
         if (!active_logged_) {
             active_logged_ = true;
@@ -182,7 +226,9 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
                       static_cast<unsigned long long>(base));
         return std::string("[anticheat] incomplete patch (base=") + base_text + "): table=" +
                (root_table_patched_ ? "ok" : "fail") +
-               " cache=" + (root_cache_patched_ ? "ok" : "fail");
+               " cache=" + (root_cache_patched_ ? "ok" : "fail") +
+               " checks=" + std::to_string(check_objects_patched()) + "/" +
+               std::to_string(ANOGS_CHECK_OBJECT_COUNT);
     }
     return {};
 }
