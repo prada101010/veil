@@ -279,30 +279,115 @@ bool SilentAimWriter::apply(ProcessMem &mem, uint64_t local, const Quat &rotatio
     if (!normalized) {
         return false;
     }
-    auto aux = read_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION);
     if (!original_) {
         original_ = *current;
-        original_camera_ = aux ? *aux : *current;
-    } else {
-        if (written_ && !quat_close(*current, *written_, 0.999f)) {
-            // Game/user updated the main aim (drag/input): follow it as the
-            // new visual orientation instead of freezing the screen.
-            original_ = *current;
-            original_camera_ = (aux && !quat_close(*aux, *written_, 0.999f)) ? *aux : *current;
-        } else if (aux && (!original_camera_ ||
-                          (!quat_close(*aux, *written_, 0.999f) &&
-                           !quat_close(*aux, *original_camera_, 0.9995f)))) {
-            original_camera_ = *aux;
-        }
-    }
-    // Keep camera/aux orientation on the user's live view while bullets use
-    // the target rotation written to the main aim field.
-    if (original_camera_) {
-        write_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION, *original_camera_);
     }
     if (quat_close(*current, *normalized, 0.999999f)) {
         written_ = *normalized;
         return true;
+    }
+    if (!original_camera_) {
+        original_camera_ = read_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION);
+    }
+    if (!lock_tried_) {
+        lock_tried_ = true;
+        uint64_t lock_obj = 0;
+        if (mem.read_u64(local + OFF_LOCK_CAMERA_ROTATION, lock_obj) &&
+            is_user_ptr(lock_obj)) {
+            bool already_active = false;
+            uint64_t bit_ptr = 0;
+            if (mem.read_u64(lock_obj + 0x10, bit_ptr) && is_user_ptr(bit_ptr)) {
+                uint32_t value = 0, mode = 0;
+                if (mem.read_u32(bit_ptr + 0x10, value) &&
+                    mem.read_u32(bit_ptr + 0x18, mode)) {
+                    if (mode == 1) {
+                        if (value != 0) {
+                            already_active = true;
+                        } else {
+                            uint32_t one = 1;
+                            if (mem.write(bit_ptr + 0x10, &one, sizeof(one))) {
+                                lock_addr_ = bit_ptr + 0x10;
+                                lock_original_ = value;
+                                lock_kind_ = 1;
+                            }
+                        }
+                    } else if (mode == 0) {
+                        if (value == 0xFFFFFFFFu) {
+                            already_active = true;
+                        } else {
+                            uint32_t all = 0xFFFFFFFFu;
+                            if (mem.write(bit_ptr + 0x10, &all, sizeof(all))) {
+                                lock_addr_ = bit_ptr + 0x10;
+                                lock_original_ = value;
+                                lock_kind_ = 2;
+                            }
+                        }
+                    }
+                }
+            }
+            if (already_active && lock_kind_ == 0) {
+                lock_kind_ = 5;
+            }
+            if (lock_kind_ == 0) {
+                uint64_t hash_ptr = 0;
+                if (mem.read_u64(lock_obj + 0x18, hash_ptr) && is_user_ptr(hash_ptr)) {
+                    int32_t count = 0;
+                    if (mem.read_i32(hash_ptr + 0x20, count)) {
+                        if (count > 0) {
+                            lock_kind_ = 5;
+                        } else {
+                            int32_t one = 1;
+                            if (mem.write(hash_ptr + 0x20, &one, sizeof(one))) {
+                                lock_addr_ = hash_ptr + 0x20;
+                                lock_original_ = static_cast<uint32_t>(count);
+                                lock_kind_ = 3;
+                            }
+                        }
+                    }
+                }
+            }
+            if (lock_kind_ == 0) {
+                // Borrow an existing BitArrayBoolean (visibility flag) as a valid
+                // lock object if the game has not allocated the lock's own one yet.
+                for (uint64_t field_off : {OFF_VISIBLE_ARRAY_A, OFF_VISIBLE_ARRAY_B,
+                                           OFF_VISIBLE_ARRAY_C}) {
+                    uint64_t borrowed = 0;
+                    if (!mem.read_u64(local + field_off, borrowed) ||
+                        !is_user_ptr(borrowed)) {
+                        continue;
+                    }
+                    uint32_t value = 0, mode = 0;
+                    if (!mem.read_u32(borrowed + 0x10, value) ||
+                        !mem.read_u32(borrowed + 0x18, mode)) {
+                        continue;
+                    }
+                    uint32_t forced = 0;
+                    if (mode == 1) {
+                        forced = 1;
+                    } else if (mode == 0) {
+                        forced = 0xFFFFFFFFu;
+                    } else {
+                        continue;
+                    }
+                    uint64_t old_ptr = 0;
+                    mem.read_u64(lock_obj + 0x10, old_ptr);
+                    if (mem.write(lock_obj + 0x10, &borrowed, sizeof(borrowed)) &&
+                        mem.write(borrowed + 0x10, &forced, sizeof(forced))) {
+                        lock_addr_ = borrowed + 0x10;
+                        lock_original_ = forced;
+                        lock_ptr_addr_ = lock_obj + 0x10;
+                        lock_saved_ptr_ = old_ptr;
+                        lock_saved_value_ = value;
+                        lock_kind_ = 4;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // Keep visual/camera aux aim rotation fixed while firing uses aim rotation.
+    if (original_camera_) {
+        write_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION, *original_camera_);
     }
     if (!write_aim(mem, local, *normalized)) {
         return false;
@@ -322,6 +407,23 @@ void SilentAimWriter::release(ProcessMem &mem, uint64_t local) {
     if (original_camera_) {
         write_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION, *original_camera_);
     }
+    if (lock_kind_ == 1 && lock_addr_) {
+        uint32_t value = 0;
+        if (mem.read_u32(lock_addr_, value)) {
+            value &= ~1u;
+            mem.write(lock_addr_, &value, sizeof(value));
+        }
+    } else if (lock_kind_ == 2 && lock_addr_) {
+        uint32_t value = lock_original_;
+        mem.write(lock_addr_, &value, sizeof(value));
+    } else if (lock_kind_ == 3 && lock_addr_) {
+        int32_t value = static_cast<int32_t>(lock_original_);
+        mem.write(lock_addr_, &value, sizeof(value));
+    } else if (lock_kind_ == 4 && lock_ptr_addr_ && lock_addr_) {
+        uint32_t value = lock_saved_value_;
+        mem.write(lock_addr_, &value, sizeof(value));
+        mem.write(lock_ptr_addr_, &lock_saved_ptr_, sizeof(lock_saved_ptr_));
+    }
     reset();
 }
 
@@ -329,6 +431,13 @@ void SilentAimWriter::reset() {
     original_.reset();
     written_.reset();
     original_camera_.reset();
+    lock_addr_ = 0;
+    lock_original_ = 0;
+    lock_ptr_addr_ = 0;
+    lock_saved_ptr_ = 0;
+    lock_saved_value_ = 0;
+    lock_kind_ = 0;
+    lock_tried_ = false;
     wrote_once_ = false;
 }
 

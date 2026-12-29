@@ -40,7 +40,7 @@ namespace {
 constexpr float NEARBY_RADIUS_M = 50.0f;
 constexpr auto LAUNCH_RETRY = std::chrono::seconds(15);
 constexpr auto STATE_REFRESH = std::chrono::milliseconds(500);
-constexpr auto ESP_REFRESH = std::chrono::milliseconds(16);
+constexpr auto ESP_REFRESH = std::chrono::milliseconds(25);
 constexpr auto AIM_TARGET_REFRESH = std::chrono::milliseconds(40);
 constexpr auto AIM_HOLD = std::chrono::milliseconds(250);
 
@@ -117,6 +117,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
     EspCollection last_col;
     bool have_col = false;
     uint64_t collected_local = 0;
+    auto last_entities_time = FireClock::time_point{};
     auto next_collect = FireClock::time_point{};
     auto next_aim_target = FireClock::time_point{};
     bool aim_was_armed = false;
@@ -139,6 +140,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
         last_col = EspCollection{};
         have_col = false;
         collected_local = 0;
+        last_entities_time = FireClock::time_point{};
         next_collect = FireClock::time_point{};
         next_aim_target = FireClock::time_point{};
     };
@@ -241,10 +243,7 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
             if (!msg.empty()) {
                 log_line(msg);
             }
-            bool all = anticheat.root_patched() && anticheat.reports_patched() &&
-                       anticheat.tdm_patched();
-            next_anticheat_refresh =
-                now + (all ? std::chrono::milliseconds(250) : std::chrono::milliseconds(100));
+            next_anticheat_refresh = now + std::chrono::milliseconds(100);
         }
 
         if (!have_static) {
@@ -334,7 +333,22 @@ void collector_loop(int forced_pid, SharedSnapshot *shared, EspOptions &options)
 
         now = FireClock::now();
         if (!have_col || collected_local != state->local_player || now >= next_collect) {
-            last_col = collect_esp(*mem, static_info, *state, reader, false);
+            EspCollection fresh = collect_esp(*mem, static_info, *state, reader, false);
+            if (!fresh.camera.valid && have_col && last_col.camera.valid) {
+                fresh.camera = last_col.camera;
+            }
+            const bool keep_old =
+                fresh.entities.empty() && have_col && !last_col.entities.empty() &&
+                last_entities_time.time_since_epoch().count() != 0 &&
+                now - last_entities_time < std::chrono::milliseconds(750);
+            if (keep_old) {
+                fresh.entities = last_col.entities;
+                fresh.local_root = last_col.local_root;
+                fresh.origin = last_col.origin;
+            } else if (!fresh.entities.empty()) {
+                last_entities_time = now;
+            }
+            last_col = std::move(fresh);
             have_col = true;
             collected_local = state->local_player;
             now = FireClock::now();

@@ -106,6 +106,7 @@ void AntiCheatPatcher::reset() {
     root_patched_ = false;
     tdm_patched_ = false;
     reports_patched_ = false;
+    ggp_patched_ = false;
     failure_logged_ = false;
     active_logged_ = false;
     attempts_ = 0;
@@ -133,6 +134,20 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
             reports_patched_ = false;
         }
     }
+    if (ggp_patched_) {
+        uint64_t sf = 0;
+        bool ok = resolve_static_fields(mem, mem.base, RVA_IL2CPP_DAPAGL_CLASS_SLOT, sf);
+        for (uint64_t off : OFF_DAPAGL_DETECT_FLAGS) {
+            uint8_t flag = 1;
+            if (!ok || !mem.read(sf + off, &flag, 1) || flag != 0) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            ggp_patched_ = false;
+        }
+    }
     if (root_patched_) {
         uint8_t ready = 0;
         uint8_t result = 1;
@@ -150,6 +165,21 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
             write_if_different(mem, sf + OFF_CLFIIKMGKHI_REPORT_ENABLED, &zero, 1)) {
             reports_patched_ = true;
             newly += " reports=off";
+        }
+    }
+
+    // 1b) Clear managed GGP detection flags (aim behavior checks).
+    if (!ggp_patched_) {
+        uint64_t sf = 0;
+        if (resolve_static_fields(mem, mem.base, RVA_IL2CPP_DAPAGL_CLASS_SLOT, sf)) {
+            bool ok = true;
+            for (uint64_t off : OFF_DAPAGL_DETECT_FLAGS) {
+                ok = write_if_different(mem, sf + off, &zero, 1) && ok;
+            }
+            if (ok) {
+                ggp_patched_ = true;
+                newly += " ggp=off";
+            }
         }
     }
 
@@ -202,7 +232,8 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
         return std::string("[anticheat] incomplete patch (base=") + base_text + "): reports=" +
                (reports_patched_ ? "ok" : "fail") +
                " root=" + (root_patched_ ? "ok" : "fail") +
-               " tdm=" + (tdm_patched_ ? "ok" : "fail");
+               " tdm=" + (tdm_patched_ ? "ok" : "fail") +
+               " ggp=" + (ggp_patched_ ? "ok" : "fail");
     }
     return {};
 }

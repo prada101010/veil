@@ -2164,14 +2164,10 @@ CameraMatrix resolve_camera(const ProcessMem &mem, TransformReader &reader,
         reasons += why;
     }
     if (last_good.valid) {
-        for (const auto &candidate : candidates) {
-            if (candidate.second == last_good.managed_camera) {
-                result = last_good;
-                result.source += "/stale";
-                if (note) *note = result.source;
-                return result;
-            }
-        }
+        result = last_good;
+        result.source += "/stale";
+        if (note) *note = result.source;
+        return result;
     }
     if (note) {
         if (reasons.empty()) {

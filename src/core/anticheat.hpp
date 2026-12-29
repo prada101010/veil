@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <istream>
 #include <string>
@@ -29,6 +30,10 @@ constexpr uint64_t RVA_IL2CPP_CLFIIKMGKHI_CLASS_SLOT = 0xA453870;
 constexpr uint64_t OFF_IL2CPP_CLASS_STATIC_FIELDS = 0xB8;
 constexpr uint64_t OFF_CLFIIKMGKHI_REPORT_ENABLED = 0x0;
 
+// ffantihack.DAPAGLLINEL GGP detection flags (static fields 0x58..0x5C).
+constexpr uint64_t RVA_IL2CPP_DAPAGL_CLASS_SLOT = 0xA4541E8;
+constexpr std::array<uint64_t, 5> OFF_DAPAGL_DETECT_FLAGS = {0x58, 0x59, 0x5A, 0x5B, 0x5C};
+
 std::vector<uint64_t> parse_library_bases(std::istream &maps, const char *needle);
 bool find_library_base(ProcessMem &mem, const char *needle, uint64_t &base);
 
@@ -43,12 +48,14 @@ public:
     bool root_patched() const { return root_patched_; }
     bool reports_patched() const { return reports_patched_; }
     bool tdm_patched() const { return tdm_patched_; }
+    bool ggp_patched() const { return ggp_patched_; }
 
 private:
     uint64_t libanogs_base_ = 0;
     bool root_patched_ = false;
     bool tdm_patched_ = false;
     bool reports_patched_ = false;
+    bool ggp_patched_ = false;
     bool failure_logged_ = false;
     bool active_logged_ = false;
     int attempts_ = 0;
