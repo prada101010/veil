@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <istream>
 #include <string>
@@ -10,7 +11,6 @@
 namespace esp {
 
 // Offsets/RVAs for libanogs.so (XCLOUD_VERSION_ACE_7.7.50.28931, build 1.135.1).
-// Root check cache: ready byte, evidence buffer, result byte.
 constexpr uint64_t RVA_ANOGS_ROOT_READY = 0x550988;
 constexpr uint64_t RVA_ANOGS_ROOT_RESULT = 0x550A0C;
 constexpr uint64_t RVA_ANOGS_ROOT_EVIDENCE = 0x550989;
@@ -24,6 +24,11 @@ constexpr uint64_t RVA_ANOGS_COLLECTOR_PTR = 0x55A218;
 constexpr uint64_t OFF_ANOGS_COLLECTOR_98 = 0x98;
 constexpr uint64_t OFF_ANOGS_COLLECTOR_HBEAT = 0x99;
 
+// ffantihack.DAPAGLLINEL GGP detection flags (static fields 0x58..0x5C).
+constexpr uint64_t RVA_IL2CPP_DAPAGL_CLASS_SLOT = 0xA4541E8;
+constexpr uint64_t OFF_IL2CPP_CLASS_STATIC_FIELDS = 0xB8;
+constexpr std::array<uint64_t, 5> OFF_DAPAGL_DETECT_FLAGS = {0x58, 0x59, 0x5A, 0x5B, 0x5C};
+
 std::vector<uint64_t> parse_library_bases(std::istream &maps, const char *needle);
 bool find_library_base(ProcessMem &mem, const char *needle, uint64_t &base);
 
@@ -31,16 +36,19 @@ class AntiCheatPatcher {
 public:
     void reset();
 
-    // Neutralizes libanogs' cached root-check result/evidence while leaving its
-    // telemetry and upload paths untouched, so ACE still receives its normal
-    // heartbeat/reports and does not flag the client for disabling data upload.
+    // Clears libanogs' cached root-check result/evidence and the managed GGP
+    // aim-behavior detection flags. Report collection, TDM/TSS upload and the
+    // heartbeat collector are left enabled so ACE does not blacklist the client
+    // for disabling data upload.
     std::string apply(ProcessMem &mem);
 
     bool root_patched() const { return root_patched_; }
+    bool ggp_patched() const { return ggp_patched_; }
 
 private:
     uint64_t libanogs_base_ = 0;
     bool root_patched_ = false;
+    bool ggp_patched_ = false;
     bool failure_logged_ = false;
     bool active_logged_ = false;
     int attempts_ = 0;
