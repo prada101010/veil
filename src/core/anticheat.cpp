@@ -26,25 +26,6 @@ bool write_if_different(ProcessMem &mem, uint64_t addr, const uint8_t *data, siz
     return mem.read(addr, check.data(), len) && std::memcmp(check.data(), data, len) == 0;
 }
 
-bool resolve_static_fields(ProcessMem &mem, uint64_t libil2cpp_base, uint64_t class_slot_rva,
-                           uint64_t &static_fields) {
-    uint64_t type_var = 0;
-    uint64_t klass = 0;
-    uint64_t fields = 0;
-    if (!mem.read_u64(libil2cpp_base + class_slot_rva, type_var) || !is_user_ptr(type_var)) {
-        return false;
-    }
-    if (!mem.read_u64(type_var, klass) || !is_user_ptr(klass)) {
-        return false;
-    }
-    if (!mem.read_u64(klass + OFF_IL2CPP_CLASS_STATIC_FIELDS, fields) ||
-        !is_user_ptr(fields)) {
-        return false;
-    }
-    static_fields = fields;
-    return true;
-}
-
 } // namespace
 
 std::vector<uint64_t> parse_library_bases(std::istream &maps, const char *needle) {
@@ -104,9 +85,6 @@ bool find_library_base(ProcessMem &mem, const char *needle, uint64_t &base) {
 void AntiCheatPatcher::reset() {
     libanogs_base_ = 0;
     root_patched_ = false;
-    tdm_patched_ = false;
-    reports_patched_ = false;
-    ggp_patched_ = false;
     failure_logged_ = false;
     active_logged_ = false;
     attempts_ = 0;
@@ -125,29 +103,8 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
     const uint8_t one = 1;
     std::string newly;
 
-    // Re-arm automatically if the game or libanogs restores any field.
-    if (reports_patched_) {
-        uint64_t sf = 0;
-        uint8_t flag = 0;
-        if (!resolve_static_fields(mem, mem.base, RVA_IL2CPP_CLFIIKMGKHI_CLASS_SLOT, sf) ||
-            !mem.read(sf + OFF_CLFIIKMGKHI_REPORT_ENABLED, &flag, 1) || flag != 0) {
-            reports_patched_ = false;
-        }
-    }
-    if (ggp_patched_) {
-        uint64_t sf = 0;
-        bool ok = resolve_static_fields(mem, mem.base, RVA_IL2CPP_DAPAGL_CLASS_SLOT, sf);
-        for (uint64_t off : OFF_DAPAGL_DETECT_FLAGS) {
-            uint8_t flag = 1;
-            if (!ok || !mem.read(sf + off, &flag, 1) || flag != 0) {
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
-            ggp_patched_ = false;
-        }
-    }
+    // Re-arm automatically if libanogs reruns the root check and restores the
+    // cached result/evidence.
     if (root_patched_) {
         uint8_t ready = 0;
         uint8_t result = 1;
@@ -157,33 +114,10 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
         }
     }
 
-    // 1) Disable the managed ffantihack reporting gate. FJJKLDNGCPI returns an
-    //    empty list and BMDBAAOLLHJ/BNHHNJJOLAE/NODIGEBNJBC short-circuit.
-    if (!reports_patched_) {
-        uint64_t sf = 0;
-        if (resolve_static_fields(mem, mem.base, RVA_IL2CPP_CLFIIKMGKHI_CLASS_SLOT, sf) &&
-            write_if_different(mem, sf + OFF_CLFIIKMGKHI_REPORT_ENABLED, &zero, 1)) {
-            reports_patched_ = true;
-            newly += " reports=off";
-        }
-    }
-
-    // 1b) Clear managed GGP detection flags (aim behavior checks).
-    if (!ggp_patched_) {
-        uint64_t sf = 0;
-        if (resolve_static_fields(mem, mem.base, RVA_IL2CPP_DAPAGL_CLASS_SLOT, sf)) {
-            bool ok = true;
-            for (uint64_t off : OFF_DAPAGL_DETECT_FLAGS) {
-                ok = write_if_different(mem, sf + off, &zero, 1) && ok;
-            }
-            if (ok) {
-                ggp_patched_ = true;
-                newly += " ggp=off";
-            }
-        }
-    }
-
-    // 2) Force every libanogs cached root result to false and clear evidence.
+    // Force libanogs' cached root-check result to false and clear evidence.
+    // Do not touch TDM/TSS, heartbeat, report collection gates, or GGP feature
+    // flags: disabling those upload paths gets the account blacklisted for
+    // "disabling data upload" even without any cheat detection.
     if (!root_patched_) {
         bool ok = write_if_different(mem, base + RVA_ANOGS_ROOT_READY, &one, 1) &&
                   write_if_different(mem, base + RVA_ANOGS_ROOT_RESULT, &zero, 1);
@@ -203,19 +137,6 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
         }
     }
 
-    // 3) Disable libanogs' own TDM/TSS upload path and e_hbeat collector.
-    bool tdm_ok = write_if_different(mem, base + RVA_ANOGS_TDM_READY, &one, 1) &&
-                  write_if_different(mem, base + RVA_ANOGS_TDM_ENABLED, &zero, 1);
-    uint64_t collector = 0;
-    if (mem.read_u64(base + RVA_ANOGS_COLLECTOR_PTR, collector) && is_user_ptr(collector)) {
-        write_if_different(mem, collector + OFF_ANOGS_COLLECTOR_98, &zero, 1);
-        write_if_different(mem, collector + OFF_ANOGS_COLLECTOR_HBEAT, &zero, 1);
-    }
-    if (tdm_ok && !tdm_patched_) {
-        tdm_patched_ = true;
-        newly += " tdm=off";
-    }
-
     if (!newly.empty()) {
         if (!active_logged_) {
             active_logged_ = true;
@@ -223,17 +144,13 @@ std::string AntiCheatPatcher::apply(ProcessMem &mem) {
         }
         return "[anticheat] patched:" + newly;
     }
-    if (!failure_logged_ && attempts_ >= 100 &&
-        (!root_patched_ || !tdm_patched_ || !reports_patched_)) {
+    if (!failure_logged_ && attempts_ >= 100 && !root_patched_) {
         failure_logged_ = true;
         char base_text[32];
         std::snprintf(base_text, sizeof(base_text), "0x%llX",
                       static_cast<unsigned long long>(base));
-        return std::string("[anticheat] incomplete patch (base=") + base_text + "): reports=" +
-               (reports_patched_ ? "ok" : "fail") +
-               " root=" + (root_patched_ ? "ok" : "fail") +
-               " tdm=" + (tdm_patched_ ? "ok" : "fail") +
-               " ggp=" + (ggp_patched_ ? "ok" : "fail");
+        return std::string("[anticheat] incomplete patch (base=") + base_text +
+               "): root=" + (root_patched_ ? "ok" : "fail");
     }
     return {};
 }
