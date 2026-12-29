@@ -1174,17 +1174,22 @@ bool is_teamless_mode(uint32_t game_mode) {
 
 std::optional<bool> is_teammate(const ProcessMem &mem, const TeamJudge &judge, uint64_t enemy,
                                 std::string *err) {
-    // MatchGame.IsSameTeam compares PlayerID byte (+0x488), not only TeamIndex.
-    // Trust it alone when present: in solo/training modes every player can have
-    // TeamIndex 0 while the PlayerID byte still distinguishes teams.
+    // MatchGame.IsSameTeam compares PlayerID byte (+0x488), but TeamIndex can
+    // collide (0 for everyone) in solo modes, and the byte can collide in other
+    // modes; require both to agree when both are readable.
     auto local_pid_team = read_player_id_team_field(mem, judge.local);
     auto enemy_pid_team = read_player_id_team_field(mem, enemy);
-    if (local_pid_team && enemy_pid_team) {
-        return *local_pid_team == *enemy_pid_team;
-    }
     std::string enemy_err;
     auto enemy_team = player_team(mem, enemy, &enemy_err);
-    if (judge.local_team && enemy_team) {
+    bool have_pid = local_pid_team && enemy_pid_team;
+    bool have_idx = judge.local_team && enemy_team;
+    if (have_pid && have_idx) {
+        return *local_pid_team == *enemy_pid_team && *judge.local_team == *enemy_team;
+    }
+    if (have_pid) {
+        return *local_pid_team == *enemy_pid_team;
+    }
+    if (have_idx) {
         return *judge.local_team == *enemy_team;
     }
     EmuOutcome out;

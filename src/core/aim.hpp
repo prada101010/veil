@@ -101,6 +101,7 @@ public:
 private:
     std::optional<Quat> original_;
     std::optional<Quat> written_;
+    std::optional<Quat> original_camera_;
     bool wrote_once_ = false;
 };
 

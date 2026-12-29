@@ -56,6 +56,15 @@ std::optional<Quat> read_quat_at(const ProcessMem &mem, uint64_t addr) {
     return q.normalized();
 }
 
+bool write_quat_at(ProcessMem &mem, uint64_t addr, const Quat &q) {
+    auto normalized = q.normalized();
+    if (!normalized) {
+        return false;
+    }
+    float f[4] = {normalized->x, normalized->y, normalized->z, normalized->w};
+    return mem.write(addr, f, sizeof(f));
+}
+
 } // namespace
 
 FireSnapshot FireSnapshot::capture(const ProcessMem &mem, uint64_t local) {
@@ -270,8 +279,26 @@ bool SilentAimWriter::apply(ProcessMem &mem, uint64_t local, const Quat &rotatio
     if (!normalized) {
         return false;
     }
+    auto aux = read_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION);
     if (!original_) {
         original_ = *current;
+        original_camera_ = aux ? *aux : *current;
+    } else {
+        if (written_ && !quat_close(*current, *written_, 0.999f)) {
+            // Game/user updated the main aim (drag/input): follow it as the
+            // new visual orientation instead of freezing the screen.
+            original_ = *current;
+            original_camera_ = (aux && !quat_close(*aux, *written_, 0.999f)) ? *aux : *current;
+        } else if (aux && (!original_camera_ ||
+                          (!quat_close(*aux, *written_, 0.999f) &&
+                           !quat_close(*aux, *original_camera_, 0.9995f)))) {
+            original_camera_ = *aux;
+        }
+    }
+    // Keep camera/aux orientation on the user's live view while bullets use
+    // the target rotation written to the main aim field.
+    if (original_camera_) {
+        write_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION, *original_camera_);
     }
     if (quat_close(*current, *normalized, 0.999999f)) {
         written_ = *normalized;
@@ -289,9 +316,11 @@ void SilentAimWriter::release(ProcessMem &mem, uint64_t local) {
     if (original_ && written_) {
         auto current = current_aim(mem, local);
         if (current && quat_close(*current, *written_, 0.999f)) {
-            auto visual = read_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION);
-            write_aim(mem, local, visual ? *visual : *original_);
+            write_aim(mem, local, *original_);
         }
+    }
+    if (original_camera_) {
+        write_quat_at(mem, local + OFF_CAMERA_AIM_ROTATION, *original_camera_);
     }
     reset();
 }
@@ -299,6 +328,7 @@ void SilentAimWriter::release(ProcessMem &mem, uint64_t local) {
 void SilentAimWriter::reset() {
     original_.reset();
     written_.reset();
+    original_camera_.reset();
     wrote_once_ = false;
 }
 

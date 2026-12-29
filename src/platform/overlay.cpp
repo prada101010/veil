@@ -40,7 +40,7 @@ namespace {
 constexpr float NEARBY_RADIUS_M = 50.0f;
 constexpr auto LAUNCH_RETRY = std::chrono::seconds(15);
 constexpr auto STATE_REFRESH = std::chrono::milliseconds(500);
-constexpr auto ESP_REFRESH = std::chrono::milliseconds(50);
+constexpr auto ESP_REFRESH = std::chrono::milliseconds(16);
 constexpr auto AIM_TARGET_REFRESH = std::chrono::milliseconds(40);
 constexpr auto AIM_HOLD = std::chrono::milliseconds(250);
 
